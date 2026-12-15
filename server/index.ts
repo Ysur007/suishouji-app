@@ -57,6 +57,20 @@ function clientIp(req: IncomingMessage): string {
 }
 
 const store = new Store(DATA_DIR);
+
+// blob 回收：启动时扫一次，之后每天一次。只删超过 7 天宽限期且无人引用的图
+const runBlobGc = () => {
+  try {
+    const r = store.gcBlobs();
+    if (r.deleted || r.marked) {
+      console.log(`[gc] blob 回收：标记 ${r.marked}，删除 ${r.deleted}，释放 ${r.freedBytes}B`);
+    }
+  } catch (err) {
+    console.error('[gc] blob 回收失败', err);
+  }
+};
+runBlobGc();
+setInterval(runBlobGc, 24 * 3600_000).unref?.();
 const startedAt = Date.now();
 
 /** 某个账号的 AI 配置目录 */
@@ -658,6 +672,12 @@ const server = http.createServer(async (req, res) => {
 
   // 图片 blob：内容寻址，PUT 上传（先传图再发引用 Op）、GET/HEAD 取图。
   // 一律带 Bearer 鉴权并按空间授权，不是公开直链；无权与不存在都回 404。
+  // 手动回收自己名下过期未引用的 blob（自动 GC 见启动定时器）
+  if (pathname === '/api/blobs/gc' && req.method === 'POST') {
+    if (!user) return json(res, 401, { error: '未登录' });
+    return json(res, 200, { ok: true, ...store.gcBlobs({ ownerId: user.id }) });
+  }
+
   if (pathname.startsWith('/api/blobs/')) {
     if (!user) return json(res, 401, { error: '未登录' });
     const hash = decodeURIComponent(pathname.slice('/api/blobs/'.length));

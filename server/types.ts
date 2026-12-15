@@ -8,12 +8,22 @@
 export type EntityKind = 'memo' | 'folder';
 
 /** 记录里对一张图片的引用：二进制在 data/blobs/<hash>，记录只带元数据 */
+export interface ThumbRef {
+  blob: string;
+  mime: string;
+  size: number;
+  width: number;
+  height: number;
+}
+
 export interface ImageRef {
   blob: string;
   mime: string;
   size: number;
   width?: number;
   height?: number;
+  /** 客户端生成的缩略图（长边约 480px）独立 blob；旧图片没有，渲染回退原图 */
+  thumb?: ThumbRef;
 }
 
 /** blob 元数据与授权：owners 是上传者，spaces 是被引用过的空间 */
@@ -23,6 +33,8 @@ export interface BlobRow {
   owners: string[];
   spaces: string[];
   createdAt: number;
+  /** GC 扫描首次发现无人引用时打的时间戳；重新被引用即清除。宽限期从这里算 */
+  unreferencedSince?: number;
 }
 
 /** 记录归属的空间：个人 `u:<userId>` 或群 `g:<groupId>` */

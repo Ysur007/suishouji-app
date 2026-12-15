@@ -2,16 +2,37 @@ export type EntityKind = 'memo' | 'folder';
 export type OpKind = 'put' | 'del';
 
 /** 图片引用：二进制在服务端 data/blobs/<hash> 与本机 IndexedDB 缓存里，记录只带元数据 */
+export interface ThumbRef {
+  blob: string;
+  mime: string;
+  size: number;
+  width: number;
+  height: number;
+}
+
 export interface ImageRef {
   blob: string;
   mime: string;
   size: number;
   width?: number;
   height?: number;
+  /** 客户端生成的缩略图（长边约 480px）独立 blob；旧图片没有，渲染回退原图 */
+  thumb?: ThumbRef;
 }
 
 /** 新记录存 ImageRef；旧记录/旧备份里可能是 base64 data URL 字符串，渲染时兼容 */
 export type MemoImage = string | ImageRef;
+
+export type ImageVariant = 'thumb' | 'full';
+
+/** 按用途挑要加载的 blob：列表用缩略图（没有就回退原图），大图用原图 */
+export function imageHashFor(image: MemoImage, variant: ImageVariant): string | null {
+  if (!isImageRef(image)) return null;
+  if (variant === 'thumb' && image.thumb && /^[0-9a-f]{64}$/.test(image.thumb.blob)) {
+    return image.thumb.blob;
+  }
+  return image.blob;
+}
 
 export function isImageRef(value: unknown): value is ImageRef {
   return (
