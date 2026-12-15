@@ -1,4 +1,5 @@
 import { motion } from 'framer-motion';
+import { memo as reactMemo, useCallback, type MouseEvent } from 'react';
 import type { Memo } from '../lib/types';
 import { formatTime } from '../lib/format';
 import { BrandGlyph, IconCheck, IconFolder, IconMore } from './Icons';
@@ -19,10 +20,10 @@ interface Props {
   /** 多选模式：点气泡是勾选，不是打开编辑器 */
   selectable?: boolean;
   picked?: boolean;
-  onPick?: () => void;
+  onPick?: (id: string) => void;
 }
 
-export function MemoBubble({
+export const MemoBubble = reactMemo(function MemoBubble({
   memo,
   index,
   side,
@@ -37,6 +38,26 @@ export function MemoBubble({
   onPick,
 }: Props) {
   const press = useLongPress((point) => onMenu(point.x, point.y, memo));
+
+  // 稳定回调：MemoImage 已 memo，内联箭头函数会让它每次都重渲染
+  const handleImage = useCallback(
+    (src: string, e: MouseEvent) => {
+      e.stopPropagation();
+      // 长按图片已经弹了菜单，松手这一下不要再开预览
+      if (press.longPressed.current) {
+        press.longPressed.current = false;
+        return;
+      }
+      // 纯图片消息里图片是唯一点得到的部分；多选态下这一下要算勾选，
+      // 否则点图只会放大、永远选不中。非多选态仍然点开预览。
+      if (selectable) {
+        onPick?.(memo.id);
+        return;
+      }
+      onImage(src);
+    },
+    [press.longPressed, selectable, onPick, onImage, memo.id],
+  );
 
   return (
     <motion.div
@@ -73,7 +94,7 @@ export function MemoBubble({
         {...press}
         onClick={() => {
           if (selectable) {
-            onPick?.();
+            onPick?.(memo.id);
             return;
           }
           if (press.longPressed.current) {
@@ -101,21 +122,7 @@ export function MemoBubble({
                 key={i}
                 className="bubble__img"
                 image={image}
-                onClick={(src, e) => {
-                  e.stopPropagation();
-                  // 长按图片已经弹了菜单，松手这一下不要再开预览
-                  if (press.longPressed.current) {
-                    press.longPressed.current = false;
-                    return;
-                  }
-                  // 纯图片消息里图片是唯一点得到的部分；多选态下这一下要算勾选，
-                  // 否则点图只会放大、永远选不中。非多选态仍然点开预览。
-                  if (selectable) {
-                    onPick?.();
-                    return;
-                  }
-                  onImage(src);
-                }}
+                onClick={handleImage}
               />
             ))}
           </div>
@@ -151,4 +158,4 @@ export function MemoBubble({
       )}
     </motion.div>
   );
-}
+});

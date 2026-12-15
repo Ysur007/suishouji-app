@@ -1,4 +1,4 @@
-import { useEffect, useState, type CSSProperties, type MouseEvent } from 'react';
+import { memo, useEffect, useState, type CSSProperties, type MouseEvent } from 'react';
 import { resolveImageSrc } from '../lib/blob';
 import { isImageRef, type MemoImage as MemoImageValue } from '../lib/types';
 
@@ -7,7 +7,7 @@ import { isImageRef, type MemoImage as MemoImageValue } from '../lib/types';
  * 内存 objectURL → IndexedDB 缓存 → 带鉴权取图。
  * 离线且没缓存时显示同尺寸占位，不让布局跳动。
  */
-export function MemoImage({
+export const MemoImage = memo(function MemoImage({
   image,
   className,
   style,
@@ -21,6 +21,10 @@ export function MemoImage({
   const [src, setSrc] = useState<string | null>(typeof image === 'string' ? image : null);
   const [failed, setFailed] = useState(false);
   const hash = isImageRef(image) ? image.blob : null;
+  const ratio =
+    isImageRef(image) && image.width && image.height
+      ? `${image.width} / ${image.height}`
+      : undefined;
 
   useEffect(() => {
     let alive = true;
@@ -53,6 +57,7 @@ export function MemoImage({
           color: 'var(--ink-4, #a3a3a3)',
           fontSize: 12,
           minHeight: 80,
+          aspectRatio: ratio,
           ...style,
         }}
         aria-label={failed ? '图片未缓存，联网后可查看' : '图片加载中'}
@@ -65,11 +70,14 @@ export function MemoImage({
   return (
     <img
       className={className}
-      style={style}
+      style={ratio ? { aspectRatio: ratio, ...style } : style}
       src={src}
       alt=""
       loading="lazy"
+      decoding="async"
+      width={isImageRef(image) ? image.width : undefined}
+      height={isImageRef(image) ? image.height : undefined}
       onClick={onClick ? (event) => onClick(src, event) : undefined}
     />
   );
-}
+});

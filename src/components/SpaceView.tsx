@@ -1,8 +1,9 @@
-import { useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import { formatDateTime } from '../lib/format';
 import { folderName, liveFolders, liveMemos, useApp } from '../lib/store';
 import type { Memo } from '../lib/types';
 import { useUI } from '../lib/ui';
+import { INITIAL_VISIBLE, growVisible, headVisible } from '../lib/window';
 import { MenuHost, useMenu } from './ContextMenu';
 import { IconFolder, IconMore, IconPin, IconSearch } from './Icons';
 import { memoActions } from './memoActions';
@@ -20,6 +21,7 @@ export function SpaceView() {
   const openLightbox = useUI((s) => s.openLightbox);
 
   const [query, setQuery] = useState('');
+  const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE);
   const { menu, openMenu, closeMenu } = useMenu();
 
   const viewBucket = useApp((s) => s.viewBucket);
@@ -39,6 +41,20 @@ export function SpaceView() {
         return b.createdAt - a.createdAt;
       });
   }, [allMemos, folderFilter, query]);
+
+  useEffect(() => {
+    setVisibleCount(INITIAL_VISIBLE);
+  }, [query, folderFilter, viewBucket]);
+
+  const shownCount = headVisible(visibleCount, filtered.length);
+  const shown = useMemo(() => filtered.slice(0, shownCount), [filtered, shownCount]);
+
+  const handleOpen = useCallback(
+    (id: string) => openSheet({ kind: 'editor', memoId: id }),
+    [openSheet],
+  );
+  const handleMenu = useCallback((x: number, y: number, id: string) => openMenu(x, y, id), [openMenu]);
+  const handleImage = useCallback((src: string) => openLightbox(src), [openLightbox]);
 
   const activeMemo = menu ? memos[menu.memoId] : null;
   const actions = activeMemo && !activeMemo.deleted ? memoActions(activeMemo) : [];
@@ -129,18 +145,28 @@ export function SpaceView() {
               </button>
             </div>
           ) : (
-            <div className="cards">
-              {filtered.map((memo) => (
-                <Card
-                  key={memo.id}
-                  memo={memo}
-                  folderLabel={folderName(folders, memo.folderId)}
-                  onOpen={() => openSheet({ kind: 'editor', memoId: memo.id })}
-                  onMenu={(x, y) => openMenu(x, y, memo.id)}
-                  onImage={(src) => openLightbox(src)}
-                />
-              ))}
-            </div>
+            <>
+              <div className="cards">
+                {shown.map((memo) => (
+                  <Card
+                    key={memo.id}
+                    memo={memo}
+                    folderLabel={folderName(folders, memo.folderId)}
+                    onOpen={handleOpen}
+                    onMenu={handleMenu}
+                    onImage={handleImage}
+                  />
+                ))}
+              </div>
+              {shownCount < filtered.length && (
+                <button
+                  className="loadMore"
+                  onClick={() => setVisibleCount((v) => growVisible(v, filtered.length))}
+                >
+                  显示更多（还有 {filtered.length - shownCount} 条）
+                </button>
+              )}
+            </>
           )}
         </div>
       </div>
@@ -150,7 +176,7 @@ export function SpaceView() {
   );
 }
 
-function Card({
+const Card = memo(function Card({
   memo,
   folderLabel,
   onOpen,
@@ -159,22 +185,29 @@ function Card({
 }: {
   memo: Memo;
   folderLabel: string | null;
-  onOpen: () => void;
-  onMenu: (x: number, y: number) => void;
+  onOpen: (id: string) => void;
+  onMenu: (x: number, y: number, id: string) => void;
   onImage: (src: string) => void;
 }) {
+  const handleImage = useCallback(
+    (src: string, e: React.MouseEvent) => {
+      e.stopPropagation();
+      onImage(src);
+    },
+    [onImage],
+  );
   return (
     <div
       className="card"
-      onClick={onOpen}
+      onClick={() => onOpen(memo.id)}
       onContextMenu={(e) => {
         e.preventDefault();
-        onMenu(e.clientX, e.clientY);
+        onMenu(e.clientX, e.clientY, memo.id);
       }}
       role="button"
       tabIndex={0}
       onKeyDown={(e) => {
-        if (e.key === 'Enter') onOpen();
+        if (e.key === 'Enter') onOpen(memo.id);
       }}
     >
       <div className="card__top">
@@ -187,7 +220,7 @@ function Card({
           onClick={(e) => {
             e.stopPropagation();
             const r = e.currentTarget.getBoundingClientRect();
-            onMenu(r.left, r.bottom);
+            onMenu(r.left, r.bottom, memo.id);
           }}
         >
           <IconMore />
@@ -209,14 +242,11 @@ function Card({
             <MemoImage
               key={i}
               image={image}
-              onClick={(src, e) => {
-                e.stopPropagation();
-                onImage(src);
-              }}
+              onClick={handleImage}
             />
           ))}
         </div>
       )}
     </div>
   );
-}
+});
