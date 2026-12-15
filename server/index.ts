@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { Store } from './store.js';
+import { MAX_BLOB_BYTES } from './blobs.js';
 import { AuthRateLimiter, isAllowedOrigin } from './guard.js';
 import type { ClientMessage, Op, Peer, ServerMessage } from './types.js';
 import {
@@ -154,6 +155,25 @@ function readBody(req: IncomingMessage, limit = 16 * 1024 * 1024): Promise<strin
   });
 }
 
+/** 二进制请求体（blob 上传），超限直接断开 */
+function readBodyBuffer(req: IncomingMessage, limit: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(new Error('payload too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
 function bearer(req: IncomingMessage): string | undefined {
   const header = req.headers.authorization;
   if (header?.startsWith('Bearer ')) return header.slice(7);
@@ -228,7 +248,7 @@ const server = http.createServer(async (req, res) => {
     res.setHeader('access-control-allow-origin', origin);
     res.setHeader('vary', 'Origin');
     res.setHeader('access-control-allow-headers', 'content-type,authorization');
-    res.setHeader('access-control-allow-methods', 'GET,POST,OPTIONS');
+    res.setHeader('access-control-allow-methods', 'GET,POST,PUT,HEAD,OPTIONS');
     res.setHeader('access-control-max-age', '86400');
   }
   if (req.method === 'OPTIONS') {
@@ -632,6 +652,42 @@ const server = http.createServer(async (req, res) => {
   }
 
   /* ----------------------------- 数据 ----------------------------- */
+
+  // 图片 blob：内容寻址，PUT 上传（先传图再发引用 Op）、GET/HEAD 取图。
+  // 一律带 Bearer 鉴权并按空间授权，不是公开直链；无权与不存在都回 404。
+  if (pathname.startsWith('/api/blobs/')) {
+    if (!user) return json(res, 401, { error: '未登录' });
+    const hash = decodeURIComponent(pathname.slice('/api/blobs/'.length));
+    if (req.method === 'PUT') {
+      try {
+        const data = await readBodyBuffer(req, MAX_BLOB_BYTES);
+        const result = store.putBlob(user.id, hash, data);
+        if (!result.ok) return json(res, result.code, { error: result.error });
+        return json(res, 200, { ok: true, ref: result.ref, existed: result.existed });
+      } catch {
+        return json(res, 413, { error: '图片过大' });
+      }
+    }
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      const result = store.readBlob(user.id, hash);
+      if ('error' in result) return json(res, result.code, { error: result.error });
+      const etag = `"${hash}"`;
+      if (req.headers['if-none-match'] === etag) {
+        res.writeHead(304, { etag, 'cache-control': 'private, max-age=31536000, immutable' });
+        return res.end();
+      }
+      res.writeHead(200, {
+        'content-type': result.mime,
+        'content-length': result.size,
+        'cache-control': 'private, max-age=31536000, immutable',
+        'x-content-type-options': 'nosniff',
+        'content-disposition': 'inline',
+        etag,
+      });
+      return res.end(req.method === 'HEAD' ? undefined : result.data);
+    }
+    return json(res, 404, { error: 'not found' });
+  }
 
   // 单条记录：整理报告里点开的记录如果本机没有（同步没补齐/换设备），用它补一条
   if (pathname === '/api/memo' && req.method === 'GET') {

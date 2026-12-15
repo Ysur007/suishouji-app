@@ -1,8 +1,9 @@
+import { ensureUploaded } from './blob';
 import { onAuthChange, onOp } from './bus';
 import { wsUrl } from './endpoint';
 import { debounce, idbGet, idbSet } from './idb';
 import { bucketOf, pendingKey, persistNow, seqKey, useApp } from './store';
-import type { Group, Op, Peer } from './types';
+import { isImageRef, type Group, type Op, type Peer } from './types';
 
 type ServerMessage =
   | { type: 'ready'; seq: number; minSeq: number; peers: Peer[]; serverTime: number }
@@ -30,6 +31,7 @@ class SyncClient {
   /** 已退出但仍停留在某个账号分区时，先攒在本机，登录同一账号再补传 */
   private offlineQueue = new Map<string, Op[]>();
   private offlineTimer: number | null = null;
+  private flushing = false;
 
   start() {
     if (this.started) return;
@@ -165,20 +167,68 @@ class SyncClient {
     this.savePending();
   }, 200);
 
+  /**
+   * 发送前先把这批 Op 引用的图片 blob 上传到服务端（先传图、再发引用，
+   * 服务端才不会收到指向不存在图片的记录）。上传失败整批留在队列里
+   * 延时重试；本机没有字节的引用直接放行，由服务端校验把关
+   * （多半是别的设备传的图，本机只是编辑/置顶）。
+   */
   private flush() {
-    if (!this.queue.length) return;
+    if (this.flushing || !this.queue.length) return;
     const ws = this.ws;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     const batch = this.queue.splice(0, 200); // 服务端单消息上限 500，分批发送
+    const batchBucket = this.bucket;
     this.inflight.push(...batch);
-    try {
-      ws.send(JSON.stringify({ type: 'ops', ops: batch }));
-    } catch {
-      this.queue.unshift(...batch);
-      this.inflight = this.inflight.filter((o) => !batch.includes(o));
-    }
-    this.syncPendingCount();
-    this.persistPending();
+    this.flushing = true;
+    void (async () => {
+      try {
+        const hashes = new Set<string>();
+        for (const op of batch) {
+          const images = (op.data as { images?: unknown[] } | undefined)?.images;
+          if (!Array.isArray(images)) continue;
+          for (const img of images) if (isImageRef(img)) hashes.add(img.blob);
+        }
+        for (const hash of hashes) {
+          if (!(await ensureUploaded(hash))) throw new Error('blob upload failed');
+        }
+        if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
+          throw new Error('connection changed');
+        }
+        ws.send(JSON.stringify({ type: 'ops', ops: batch }));
+      } catch {
+        // 还没发出去：退回队列头部，稍后重试（断线时 onclose 也会做同样的事，去重靠引用过滤）
+        this.inflight = this.inflight.filter((o) => !batch.includes(o));
+        if (this.bucket !== batchBucket) {
+          // 上传途中切了账号：这批属于旧分区，落盘等下次登录该账号补发，绝不串号
+          const saved = (await idbGet<Op[]>(pendingKey(batchBucket))) ?? [];
+          const seen = new Set((Array.isArray(saved) ? saved : []).map((o) => o.id));
+          await idbSet(
+            pendingKey(batchBucket),
+            (Array.isArray(saved) ? saved : []).concat(batch.filter((o) => !seen.has(o.id))),
+          );
+          return;
+        }
+        const queued = new Set(this.queue.map((o) => o.id));
+        this.queue.unshift(...batch.filter((o) => !queued.has(o.id)));
+        if (!this.flushTimer) {
+          this.flushTimer = window.setTimeout(() => {
+            this.flushTimer = null;
+            this.flush();
+          }, 3000);
+        }
+      } finally {
+        this.flushing = false;
+        this.syncPendingCount();
+        this.persistPending();
+        if (this.queue.length && this.ws?.readyState === WebSocket.OPEN) {
+          // 还有积压且连接正常：继续下一批（失败重试已由上面的定时器负责，
+          // 这里只在上一批成功发出时才会立刻推进，因为失败时 queue 头部还是原批
+          // 且 flushTimer 已占用，enqueue 的定时器不会重复触发）
+          if (!this.flushTimer) this.flush();
+        }
+      }
+    })();
   }
 
   private connect() {

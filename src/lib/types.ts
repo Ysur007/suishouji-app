@@ -1,6 +1,27 @@
 export type EntityKind = 'memo' | 'folder';
 export type OpKind = 'put' | 'del';
 
+/** 图片引用：二进制在服务端 data/blobs/<hash> 与本机 IndexedDB 缓存里，记录只带元数据 */
+export interface ImageRef {
+  blob: string;
+  mime: string;
+  size: number;
+  width?: number;
+  height?: number;
+}
+
+/** 新记录存 ImageRef；旧记录/旧备份里可能是 base64 data URL 字符串，渲染时兼容 */
+export type MemoImage = string | ImageRef;
+
+export function isImageRef(value: unknown): value is ImageRef {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as ImageRef).blob === 'string' &&
+    /^[0-9a-f]{64}$/.test((value as ImageRef).blob)
+  );
+}
+
 export interface Memo {
   id: string;
   /** 创建者设备 id，用于「来自哪台设备」的展示 */
@@ -19,7 +40,7 @@ export interface Memo {
    */
   todoDone?: Record<string, number>;
   text: string;
-  images: string[];
+  images: MemoImage[];
   folderId: string | null;
   pinned: boolean;
   createdAt: number;

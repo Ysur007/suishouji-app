@@ -3,6 +3,7 @@ import { formatDateTime } from '../lib/format';
 import { liveFolders, useApp } from '../lib/store';
 import { useUI } from '../lib/ui';
 import { IconPlus, IconTrash } from './Icons';
+import { MemoImage } from './MemoImage';
 
 export function MemoEditorBody({ memoId, onClose }: { memoId: string; onClose: () => void }) {
   const memo = useApp((s) => s.memos[memoId]);
@@ -90,13 +91,12 @@ export function MemoEditorBody({ memoId, onClose }: { memoId: string; onClose: (
           <div className="field">
             <span className="field__label">图片</span>
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-              {memo.images.map((src, i) => (
-                <img
+              {memo.images.map((image, i) => (
+                <MemoImage
                   key={i}
-                  src={src}
-                  alt=""
+                  image={image}
                   style={{ width: 62, height: 62, objectFit: 'cover', borderRadius: 10 }}
-                  onClick={() => useUI.getState().openLightbox(src)}
+                  onClick={(src) => useUI.getState().openLightbox(src)}
                 />
               ))}
             </div>

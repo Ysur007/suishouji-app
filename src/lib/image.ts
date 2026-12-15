@@ -10,7 +10,19 @@ const MAX_EDGE = 1600;
 const QUALITY = 0.82;
 const ALPHA_QUALITY = 0.92;
 
-export async function fileToImage(file: File): Promise<string> {
+export interface PreparedImage {
+  blob: Blob;
+  width: number;
+  height: number;
+  /** 本地预览 objectURL，用完由调用方 revoke */
+  preview: string;
+}
+
+function canvasBlob(canvas: HTMLCanvasElement, type: string, quality?: number): Promise<Blob | null> {
+  return new Promise((resolve) => canvas.toBlob(resolve, type, quality));
+}
+
+export async function fileToImage(file: File): Promise<PreparedImage> {
   const dataUrl = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result));
@@ -27,19 +39,28 @@ export async function fileToImage(file: File): Promise<string> {
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext('2d');
-  if (!ctx) return dataUrl;
+  if (!ctx) return { blob: file, width: img.width, height: img.height, preview: dataUrl };
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(img, 0, 0, width, height);
 
   const transparent = file.type !== 'image/jpeg' && hasAlpha(ctx, width, height);
 
+  const supported = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(file.type);
+  const finish = (blob: Blob): PreparedImage => ({
+    blob,
+    width,
+    height,
+    preview: URL.createObjectURL(blob),
+  });
+
   if (transparent) {
     // 透明优先，宁可不压那么狠，也不要把透明区压成黑块
-    const webp = canvas.toDataURL('image/webp', ALPHA_QUALITY);
-    if (webp.startsWith('data:image/webp')) {
-      return webp.length < dataUrl.length ? webp : dataUrl;
+    const webp = await canvasBlob(canvas, 'image/webp', ALPHA_QUALITY);
+    if (webp && webp.type === 'image/webp') {
+      return finish(webp.size < file.size || !supported ? webp : file);
     }
-    return canvas.toDataURL('image/png');
+    const png = await canvasBlob(canvas, 'image/png');
+    return finish(png ?? file);
   }
 
   // 不透明的图：先铺一层白底，避免边缘半透明像素在编码时发黑
@@ -47,13 +68,16 @@ export async function fileToImage(file: File): Promise<string> {
   flat.width = width;
   flat.height = height;
   const flatCtx = flat.getContext('2d');
-  if (!flatCtx) return canvas.toDataURL('image/jpeg', QUALITY);
+  if (!flatCtx) {
+    const jpeg = await canvasBlob(canvas, 'image/jpeg', QUALITY);
+    return finish(jpeg ?? file);
+  }
   flatCtx.fillStyle = '#ffffff';
   flatCtx.fillRect(0, 0, width, height);
   flatCtx.drawImage(canvas, 0, 0);
 
-  const compressed = flat.toDataURL('image/jpeg', QUALITY);
-  return compressed.length < dataUrl.length ? compressed : dataUrl;
+  const compressed = await canvasBlob(flat, 'image/jpeg', QUALITY);
+  return finish(compressed && (compressed.size < file.size || !supported) ? compressed : file);
 }
 
 /**
@@ -99,9 +123,9 @@ function loadImage(src: string): Promise<HTMLImageElement> {
   });
 }
 
-export async function filesToImages(files: FileList | File[]): Promise<string[]> {
+export async function filesToImages(files: FileList | File[]): Promise<PreparedImage[]> {
   const list = Array.from(files).filter((f) => f.type.startsWith('image/'));
-  const out: string[] = [];
+  const out: PreparedImage[] = [];
   for (const file of list.slice(0, 4)) {
     try {
       out.push(await fileToImage(file));

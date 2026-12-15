@@ -1,12 +1,13 @@
 import { AnimatePresence, motion } from 'framer-motion';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { filesToImages } from '../lib/image';
+import { prepareImageRef } from '../lib/blob';
+import { filesToImages, type PreparedImage } from '../lib/image';
 import { liveFolders, useApp } from '../lib/store';
 import { IconClose, IconFolder, IconImage, IconSend } from './Icons';
 
 export function Composer({ overlay }: { overlay?: ReactNode } = {}) {
   const [text, setText] = useState('');
-  const [images, setImages] = useState<string[]>([]);
+  const [images, setImages] = useState<PreparedImage[]>([]);
   const [busy, setBusy] = useState(false);
   const [targetId, setTargetId] = useState<string | null>(null);
   const [picker, setPicker] = useState(false);
@@ -48,7 +49,13 @@ export function Composer({ overlay }: { overlay?: ReactNode } = {}) {
   const send = async () => {
     if (!canSend) return;
     setBusy(true);
-    addMemo({ text, images, folderId: targetId });
+    // 先把图片字节存进本机缓存并登记引用，记录/Op 只带引用；
+    // 服务端上传由同步层在发 Op 前完成，失败整批留在队列重试，不丢图
+    const refs = await Promise.all(
+      images.map((img) => prepareImageRef(img.blob, { width: img.width, height: img.height })),
+    );
+    addMemo({ text, images: refs, folderId: targetId });
+    for (const img of images) URL.revokeObjectURL(img.preview);
     setText('');
     setImages([]);
     requestAnimationFrame(() => {
@@ -59,8 +66,14 @@ export function Composer({ overlay }: { overlay?: ReactNode } = {}) {
 
   const pickImages = async (files: FileList | File[] | null) => {
     if (!files || !files.length) return;
-    const urls = await filesToImages(files);
-    if (urls.length) setImages((prev) => [...prev, ...urls].slice(0, 4));
+    const prepared = await filesToImages(files);
+    if (prepared.length) {
+      setImages((prev) => {
+        const next = [...prev, ...prepared].slice(0, 4);
+        for (const dropped of [...prev, ...prepared].slice(4)) URL.revokeObjectURL(dropped.preview);
+        return next;
+      });
+    }
   };
 
   return (
@@ -76,7 +89,7 @@ export function Composer({ overlay }: { overlay?: ReactNode } = {}) {
               exit={{ opacity: 0, height: 0, marginBottom: 0 }}
               transition={{ type: 'spring', stiffness: 400, damping: 34 }}
             >
-              {images.map((src, i) => (
+              {images.map((img, i) => (
                 <motion.div
                   key={i}
                   className="attachment"
@@ -85,11 +98,14 @@ export function Composer({ overlay }: { overlay?: ReactNode } = {}) {
                   exit={{ opacity: 0, scale: 0.8 }}
                   transition={{ type: 'spring', stiffness: 500, damping: 32 }}
                 >
-                  <img src={src} alt="" />
+                  <img src={img.preview} alt="" />
                   <button
                     className="attachment__x"
                     aria-label="移除图片"
-                    onClick={() => setImages((prev) => prev.filter((_, idx) => idx !== i))}
+                    onClick={() => {
+                      URL.revokeObjectURL(img.preview);
+                      setImages((prev) => prev.filter((_, idx) => idx !== i));
+                    }}
                   >
                     <IconClose />
                   </button>

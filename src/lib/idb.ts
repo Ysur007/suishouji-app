@@ -69,3 +69,24 @@ export function debounce<T extends (...args: never[]) => void>(fn: T, wait: numb
     timer = setTimeout(() => fn(...args), wait);
   }) as T;
 }
+
+/** 删除某前缀下的全部键（清本机缓存时连图片 blob 缓存一起清） */
+export async function idbDelPrefix(prefix: string): Promise<void> {
+  try {
+    const db = await open();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE, 'readwrite');
+      const store = tx.objectStore(STORE);
+      const req = store.getAllKeys();
+      req.onsuccess = () => {
+        for (const key of req.result) {
+          if (typeof key === 'string' && key.startsWith(prefix)) store.delete(key);
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    /* ignore */
+  }
+}

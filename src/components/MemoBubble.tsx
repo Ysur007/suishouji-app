@@ -3,6 +3,7 @@ import type { Memo } from '../lib/types';
 import { formatTime } from '../lib/format';
 import { BrandGlyph, IconCheck, IconFolder, IconMore } from './Icons';
 import { useLongPress } from './ContextMenu';
+import { MemoImage } from './MemoImage';
 
 interface Props {
   memo: Memo;
@@ -95,14 +96,12 @@ export function MemoBubble({
 
         {memo.images.length > 0 && (
           <div className="bubble__images" data-count={Math.min(memo.images.length, 2)}>
-            {memo.images.map((src, i) => (
-              <img
+            {memo.images.map((image, i) => (
+              <MemoImage
                 key={i}
                 className="bubble__img"
-                src={src}
-                alt=""
-                loading="lazy"
-                onClick={(e) => {
+                image={image}
+                onClick={(src, e) => {
                   e.stopPropagation();
                   // 长按图片已经弹了菜单，松手这一下不要再开预览
                   if (press.longPressed.current) {

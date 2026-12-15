@@ -7,6 +7,24 @@
 
 export type EntityKind = 'memo' | 'folder';
 
+/** 记录里对一张图片的引用：二进制在 data/blobs/<hash>，记录只带元数据 */
+export interface ImageRef {
+  blob: string;
+  mime: string;
+  size: number;
+  width?: number;
+  height?: number;
+}
+
+/** blob 元数据与授权：owners 是上传者，spaces 是被引用过的空间 */
+export interface BlobRow {
+  mime: string;
+  size: number;
+  owners: string[];
+  spaces: string[];
+  createdAt: number;
+}
+
 /** 记录归属的空间：个人 `u:<userId>` 或群 `g:<groupId>` */
 export type SpaceId = string;
 export type OpKind = 'put' | 'del';

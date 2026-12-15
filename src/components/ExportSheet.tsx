@@ -70,7 +70,7 @@ export function ExportBody({ onClose }: { onClose: () => void }) {
     setBusy(true);
     try {
       if (source === 'server') await exportServerBackup(notify, scope);
-      else exportLocalBackup(memos, folders, notify, scope);
+      else await exportLocalBackup(memos, folders, notify, scope);
       onClose();
     } finally {
       setBusy(false);
