@@ -20,6 +20,9 @@ import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import path from 'node:path';
 import { assertAiUrlAllowed, validateAiBaseUrl } from './guard.js';
+import type { AiUsage } from '../src/lib/ai-organize.js';
+
+export type { AiUsage };
 
 export type Provider = 'auto' | 'openai' | 'anthropic' | 'gemini';
 export type ResolvedProvider = Exclude<Provider, 'auto'>;
@@ -602,15 +605,48 @@ function safeEndpointOf(url: string): string {
   return url.replace(/key=[^&]*/i, 'key=***');
 }
 
+/** 三种协议的 usage 字段各不相同，统一成 AiUsage；接口没返回就给 undefined */
+export function extractUsage(data: Record<string, unknown>): AiUsage | undefined {
+  const num = (v: unknown) => (typeof v === 'number' && v >= 0 ? v : undefined);
+  const usage = (data.usage ?? {}) as Record<string, unknown>;
+  const meta = (data.usageMetadata ?? {}) as Record<string, unknown>;
+  // Anthropic 流式 message_delta 的 usage 在顶层，message_start 在 message.usage
+  const msgUsage = ((data.message as Record<string, unknown> | undefined)?.usage ?? {}) as Record<string, unknown>;
+  const prompt = num(usage.prompt_tokens) ?? num(usage.input_tokens) ?? num(meta.promptTokenCount) ?? num(msgUsage.input_tokens);
+  const completion =
+    num(usage.completion_tokens) ?? num(usage.output_tokens) ?? num(meta.candidatesTokenCount) ?? num(msgUsage.output_tokens);
+  const total = num(usage.total_tokens) ?? num(meta.totalTokenCount) ??
+    (prompt !== undefined || completion !== undefined ? (prompt ?? 0) + (completion ?? 0) : undefined);
+  if (prompt === undefined && completion === undefined && total === undefined) return undefined;
+  return { promptTokens: prompt, completionTokens: completion, totalTokens: total };
+}
+
+function mergeUsage(a: AiUsage | undefined, b: AiUsage | undefined): AiUsage | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  const prompt = b.promptTokens ?? a.promptTokens;
+  const completion = Math.max(a.completionTokens ?? 0, b.completionTokens ?? 0) || undefined;
+  return {
+    promptTokens: prompt,
+    completionTokens: completion,
+    totalTokens: b.totalTokens ?? ((prompt ?? 0) + (completion ?? 0) || undefined),
+  };
+}
+
 async function postStream(
   url: string,
   headers: Record<string, string>,
   body: unknown,
   onText: (delta: string) => void,
-  timeoutMs = 60000,
+  opts: { timeoutMs?: number; signal?: AbortSignal; onUsage?: (u: AiUsage) => void } = {},
 ): Promise<boolean> {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs ?? 60000);
+  const onAbort = () => ctrl.abort();
+  if (opts.signal) {
+    if (opts.signal.aborted) ctrl.abort();
+    else opts.signal.addEventListener('abort', onAbort, { once: true });
+  }
   try {
     const res = await safeFetch(url, {
       method: 'POST',
@@ -641,7 +677,10 @@ async function postStream(
           const payload = line.slice(5).trim();
           if (payload && payload !== '[DONE]') {
             try {
-              onText(extractStreamDelta(JSON.parse(payload)));
+              const ev = JSON.parse(payload) as Record<string, unknown>;
+              onText(extractStreamDelta(ev));
+              const u = extractUsage(ev);
+              if (u) opts.onUsage?.(u);
             } catch {
               /* 单个坏包忽略 */
             }
@@ -655,6 +694,7 @@ async function postStream(
     return false;
   } finally {
     clearTimeout(timer);
+    opts.signal?.removeEventListener('abort', onAbort);
   }
 }
 
@@ -684,7 +724,7 @@ function buildOpenAi(cfg: LlmConfig, messages: ChatTurn[], json: boolean, stream
       messages: messages.map((m) => ({ role: m.role, content: m.content })),
       temperature: 0.3,
       max_tokens: cfg.maxTokens,
-      ...(stream ? { stream: true } : {}),
+      ...(stream ? { stream: true, stream_options: { include_usage: true } } : {}),
       ...(json ? { response_format: { type: 'json_object' } } : {}),
     },
   };
@@ -779,6 +819,15 @@ export async function chatComplete(
   messages: ChatTurn[],
   opts: { json?: boolean } = {},
 ): Promise<string> {
+  return (await chatCompleteWithUsage(dataDir, messages, opts)).text;
+}
+
+/** 一次性调用并带回接口返回的 usage（没有就 undefined，不估算、不编造费用） */
+export async function chatCompleteWithUsage(
+  dataDir: string,
+  messages: ChatTurn[],
+  opts: { json?: boolean } = {},
+): Promise<{ text: string; usage?: AiUsage }> {
   const cfg = loadConfig(dataDir);
   if (!cfg.apiKey) throw new Error('未配置 API Key');
   const resolved = resolveProvider(cfg);
@@ -786,7 +835,7 @@ export async function chatComplete(
   const data = await postJson(url, headers, body);
   const text = extractText(resolved, data);
   if (!text) throw new Error('模型返回为空');
-  return text;
+  return { text, usage: extractUsage(data) };
 }
 
 /**
@@ -797,26 +846,36 @@ export async function chatStreamText(
   dataDir: string,
   messages: ChatTurn[],
   onDelta: (text: string) => void,
-): Promise<string> {
+  opts: { signal?: AbortSignal } = {},
+): Promise<{ text: string; usage?: AiUsage }> {
   const cfg = loadConfig(dataDir);
   if (!cfg.apiKey) throw new Error('未配置 API Key');
   const resolved = resolveProvider(cfg);
   const { url, headers, body } = build(cfg, resolved, messages, false, true);
 
   let acc = '';
-  const ok = await postStream(url, headers, body, (delta) => {
-    if (!delta) return;
-    acc += delta;
-    onDelta(delta);
-  });
-  if (ok && acc) return acc;
+  let usage: AiUsage | undefined;
+  const ok = await postStream(
+    url,
+    headers,
+    body,
+    (delta) => {
+      if (!delta) return;
+      acc += delta;
+      onDelta(delta);
+    },
+    { signal: opts.signal, onUsage: (u) => (usage = mergeUsage(usage, u)) },
+  );
+  if (opts.signal?.aborted) throw new Error('已取消');
+  if (ok && acc) return { text: acc, usage };
 
-  const text = await chatComplete(dataDir, messages);
-  for (const chunk of text.match(/[^\n]{1,16}\n?|[\n]/g) ?? [text]) {
+  const fallback = await chatCompleteWithUsage(dataDir, messages);
+  for (const chunk of fallback.text.match(/[^\n]{1,16}\n?|[\n]/g) ?? [fallback.text]) {
+    if (opts.signal?.aborted) throw new Error('已取消');
     onDelta(chunk);
     await new Promise((r) => setTimeout(r, 12));
   }
-  return text;
+  return fallback;
 }
 
 /** 连通性测试：发一句最短的话，返回延迟与回声 */

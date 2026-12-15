@@ -8,7 +8,8 @@
 
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
-import { chatStream, type ChatRef, type ChatTurn } from '../lib/ai';
+import { chatStream, friendlyError, type ChatRef, type ChatTurn } from '../lib/ai';
+import { formatUsage } from '../lib/ai-organize';
 import { EngineTag } from '../components/EngineTag';
 import { useAi } from '../lib/aiui';
 import { liveMemos, useApp } from '../lib/store';
@@ -117,11 +118,11 @@ export function ChatPage() {
             return copy;
           });
         },
-        onDone: ({ refs, engine }) => {
+        onDone: ({ refs, engine, usage }) => {
           apply((prev) => {
             const copy = [...prev];
             const last = copy[copy.length - 1];
-            copy[copy.length - 1] = { ...last, refs, engine };
+            copy[copy.length - 1] = { ...last, refs, engine, usage };
             return copy;
           });
           setBusy(false);
@@ -129,7 +130,7 @@ export function ChatPage() {
         },
         onError: (message) => {
           setBusy(false);
-          setError(message);
+          setError(friendlyError(message));
           apply((prev) => prev.slice(0, -1));
         },
       },
@@ -203,7 +204,19 @@ export function ChatPage() {
                   key={i}
                   turn={t}
                   streaming={busy && i === turns.length - 1}
-                  onOpenRef={(ref: ChatRef) => openSheet({ kind: 'editor', memoId: ref.id })}
+                  onOpenRef={(ref: ChatRef) => {
+                    if (memos[ref.id] && !memos[ref.id].deleted) {
+                      openSheet({ kind: 'editor', memoId: ref.id });
+                      return;
+                    }
+                    void useApp
+                      .getState()
+                      .ensureMemo(ref.id)
+                      .then((memo) => {
+                        if (memo) openSheet({ kind: 'editor', memoId: ref.id });
+                        else useApp.getState().notify('这条引用记录取不到，可能已删除', 'error');
+                      });
+                  }}
                 />
               ),
             )
@@ -308,6 +321,9 @@ function AssistantTurn({
           {streaming && turn.content !== '' ? <span className="chatCursor" /> : null}
         </div>
 
+        {formatUsage(turn.usage) ? (
+          <div className="chatUsage">{formatUsage(turn.usage)}</div>
+        ) : null}
         {turn.refs?.length ? (
           <div className="chatRefs">
             <span className="chatRefs__label">引用</span>

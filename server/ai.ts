@@ -15,7 +15,22 @@
  *   6. 待办按句式线索（记得 / 要 / 明天 / 截止 / 预约…）抽取。
  */
 
-import { chatComplete, loadConfig } from './llm.js';
+import { chatComplete, chatCompleteWithUsage, loadConfig } from './llm.js';
+import {
+  buildOrganizePrompt,
+  buildSuggestPrompt,
+  composeLocalDocument,
+  parseOrganizeResult,
+  parseSuggestResult,
+  suggestFolderLocal,
+  type AiUsage,
+  type FolderLike,
+  type FolderSuggestion,
+  type OrganizeDocument,
+  type OrganizeKind,
+} from '../src/lib/ai-organize.js';
+
+export type { AiUsage, FolderSuggestion, OrganizeDocument, OrganizeKind };
 
 export type Engine = 'llm' | 'local';
 
@@ -63,6 +78,11 @@ export interface OrganizeReport {
   /** 模型调用失败时回退本地引擎的原因，界面要如实说明 */
   notice?: string;
   empty?: boolean;
+  /** 整理类型与结构化文档（日报/周报/待办…）：可预览编辑后存为新记录 */
+  kind?: OrganizeKind;
+  document?: OrganizeDocument;
+  /** 接口返回的用量；本地引擎或接口没返回时缺省，不估算 */
+  usage?: AiUsage;
 }
 
 export interface ChatMessage {
@@ -729,4 +749,84 @@ ${context}`,
   ]);
 
   return { answer: answer.trim() || '模型没有返回内容。', refs };
+}
+
+/* ------------------------------------------------------------------ *
+ * 结构化整理（日报 / 周报 / 待办 / 会议纪要 / 灵感归类）与归类建议
+ * ------------------------------------------------------------------ */
+
+/**
+ * 一键整理增强：始终先算本地报告（主题/待办/引用都有据可查），
+ * 有模型时再让模型按类型与模板产出结构化文档；模型失败回退本地拼装并说明。
+ * 原记录只读，结果是新文档，不覆盖任何记录。
+ */
+export async function organizeStructured(
+  dataDir: string,
+  memos: AiMemo[],
+  opts: { label: string; days: number | null; kind: OrganizeKind; template?: string | null },
+): Promise<OrganizeReport> {
+  const local = organizeLocal(memos, opts.label, opts.days);
+  const localDoc = composeLocalDocument(opts.kind, local, memos, opts.label);
+  if (!memos.length || !hasKey(dataDir)) {
+    return { ...local, kind: opts.kind, document: localDoc };
+  }
+  try {
+    const prompt = buildOrganizePrompt({
+      kind: opts.kind,
+      memos,
+      rangeLabel: opts.label,
+      template: opts.template,
+    });
+    const { text, usage } = await chatCompleteWithUsage(
+      dataDir,
+      [
+        { role: 'system', content: '你是中文信息整理助手，只输出合法 JSON，不编造记录里没有的信息。' },
+        { role: 'user', content: prompt },
+      ],
+      { json: true },
+    );
+    const document = parseOrganizeResult(text, opts.kind, memos);
+    if (!document.sections.length) throw new Error('模型没有返回可用的结构化结果');
+    return {
+      ...local,
+      engine: 'llm',
+      model: loadConfig(dataDir).model,
+      kind: opts.kind,
+      document,
+      usage,
+    };
+  } catch (err) {
+    return {
+      ...local,
+      kind: opts.kind,
+      document: localDoc,
+      notice: `模型调用失败，已用本地引擎拼装。原因：${(err as Error).message}`,
+    };
+  }
+}
+
+/**
+ * 文件夹/标签建议：有模型走模型并校验 folderId 必须在可选列表内，
+ * 无模型或模型失败走本地关键词/历史规则。只给建议，生效与否由用户确认。
+ */
+export async function suggestFolder(
+  dataDir: string,
+  text: string,
+  folders: FolderLike[],
+  history: AiMemo[] = [],
+): Promise<FolderSuggestion> {
+  if (!hasKey(dataDir) || !folders.length) return suggestFolderLocal(text, folders, history);
+  try {
+    const raw = await chatComplete(
+      dataDir,
+      [
+        { role: 'system', content: '你是中文笔记归类助手，只输出合法 JSON。' },
+        { role: 'user', content: buildSuggestPrompt(text, folders) },
+      ],
+      { json: true },
+    );
+    return parseSuggestResult(raw, folders, text);
+  } catch {
+    return suggestFolderLocal(text, folders, history);
+  }
 }

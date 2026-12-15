@@ -6385,3 +6385,158 @@ textarea.field__input {
     height: 36px;
   }
 }
+
+/* ---- AI 整理增强：类型/范围/模板/文档/归类建议 ---- */
+.seg--wrap {
+  flex-wrap: wrap;
+}
+.orgBar__tpl {
+  height: 32px;
+  padding: 0 12px;
+  font-size: 12.5px;
+}
+.orgTpl,
+.orgPick {
+  max-width: 760px;
+  margin: 12px auto 0;
+  padding: 12px 14px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+}
+.orgTpl__hint,
+.orgPick__head,
+.orgPick__empty {
+  font-size: 12px;
+  color: var(--ink-3);
+  line-height: 1.6;
+}
+.orgTpl__input,
+.orgDoc__input {
+  width: 100%;
+  margin-top: 8px;
+  padding: 10px 12px;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--ink);
+  background: var(--canvas);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  resize: vertical;
+}
+.orgTpl__actions,
+.orgDoc__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 10px;
+}
+.orgPick__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 0;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+  cursor: pointer;
+}
+.orgPick__text,
+.orgSuggest__text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-2);
+}
+.orgDoc,
+.orgSuggest {
+  max-width: 760px;
+  margin: 0 auto 22px;
+  padding: 16px 18px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+}
+.orgDoc__head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.orgDoc__head h2 {
+  font-size: 17px;
+  margin: 0;
+}
+.orgDoc__section h3 {
+  font-size: 13px;
+  margin: 16px 0 6px;
+  color: var(--ink-2);
+}
+.orgDoc__section ul {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13.5px;
+  line-height: 1.7;
+  color: var(--ink);
+}
+.orgDoc__ref {
+  margin-left: 8px;
+  padding: 1px 7px;
+  font-size: 11px;
+  color: var(--ink-3);
+  background: var(--accent-wash);
+  border-radius: var(--r-pill);
+  white-space: nowrap;
+}
+.orgDoc__ref:hover {
+  color: var(--ink);
+}
+.orgDoc__editLabel {
+  display: block;
+  margin-top: 18px;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+.orgSuggest__row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 0;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+}
+.orgSuggest__result {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  color: var(--ink);
+}
+.orgSuggest__why {
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+.orgSuggest__tags {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--ink-3);
+  cursor: pointer;
+}
+.chatUsage {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--ink-4);
+}
+@media (pointer: coarse) {
+  .orgDoc__ref,
+  .orgPick__row,
+  .orgSuggest__row .btn {
+    min-height: 44px;
+  }
+}

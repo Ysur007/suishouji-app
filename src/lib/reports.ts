@@ -6,6 +6,7 @@
  */
 
 import type { ChatTurn, OrganizeReport } from './ai';
+import { sanitizeTemplate, type OrganizeKind } from './ai-organize';
 
 const REPORT_LIMIT = 20;
 const CHAT_LIMIT = 30;
@@ -79,4 +80,31 @@ export function titleOf(turns: ChatTurn[]): string {
   const first = turns.find((t) => t.role === 'user')?.content ?? '新的对话';
   const clean = first.replace(/\s+/g, ' ').trim();
   return clean.length > 18 ? `${clean.slice(0, 18)}…` : clean;
+}
+
+/* ---------------- 提示词模板（本机保存，按账号分区） ----------------
+ * 模板是个人偏好不是数据：存本机即可，换设备重填一次；
+ * 不进同步 Op，避免为几百字模板动同步协议。 */
+
+const templateKey = (bucket: string) => `ssj:ai:templates:${bucket}`;
+
+export function loadTemplate(bucket: string, kind: OrganizeKind): string {
+  try {
+    const raw = localStorage.getItem(templateKey(bucket));
+    const map = raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    return sanitizeTemplate(map[kind], kind);
+  } catch {
+    return sanitizeTemplate(null, kind);
+  }
+}
+
+export function saveTemplate(bucket: string, kind: OrganizeKind, template: string): void {
+  try {
+    const raw = localStorage.getItem(templateKey(bucket));
+    const map = raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    map[kind] = sanitizeTemplate(template, kind);
+    localStorage.setItem(templateKey(bucket), JSON.stringify(map));
+  } catch {
+    /* 存不下不影响使用 */
+  }
 }

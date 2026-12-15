@@ -11,11 +11,20 @@ import type { ClientMessage, Op, Peer, ServerMessage } from './types.js';
 import {
   chatLocal,
   hasKey,
-  organizeLocal,
-  organizeWithLlm,
+  organizeStructured,
+  retrieve,
+  suggestFolder,
   type AiMemo,
   type ChatMessage,
 } from './ai.js';
+import {
+  filterByRange,
+  isOrganizeKind,
+  isRangePreset,
+  RANGE_LABEL,
+  sanitizeTemplate,
+  type RangePreset,
+} from '../src/lib/ai-organize.js';
 import {
   accountDir,
   chatStreamText,
@@ -230,7 +239,7 @@ function serveStatic(res: ServerResponse, pathname: string) {
 /** 把该用户可见的记录整理成 AI 需要的扁平结构 */
 function memosFor(
   userId: string,
-  opts: { spaceId?: string; days?: number | null; folderId?: string | null } = {},
+  opts: { spaceId?: string; days?: number | null; folderId?: string | null; memoIds?: string[] } = {},
 ): AiMemo[] {
   const now = Date.now();
   const out: AiMemo[] = [];
@@ -243,6 +252,7 @@ function memosFor(
     if (opts.days && opts.days > 0 && now - createdAt > opts.days * 86400000) continue;
     const folderId = ((r as Record<string, unknown>).folderId ?? null) as string | null;
     if (opts.folderId && folderId !== opts.folderId) continue;
+    if (opts.memoIds && !opts.memoIds.includes(r.id)) continue;
     out.push({
       id: r.id,
       text,
@@ -580,19 +590,66 @@ const server = http.createServer(async (req, res) => {
         spaceId?: string;
         days?: number | null;
         folderId?: string | null;
+        kind?: string;
+        range?: string;
+        memoIds?: string[];
+        template?: string;
       };
-      const days = body.days === null || body.days === undefined ? null : Number(body.days);
-      const memos = memosFor(user.id, {
+      const kind = isOrganizeKind(body.kind) ? body.kind : 'topics';
+      const range: RangePreset | null = isRangePreset(body.range) ? body.range : null;
+      const selectedIds = Array.isArray(body.memoIds)
+        ? body.memoIds.filter((x): x is string => typeof x === 'string').slice(0, 500)
+        : [];
+      // 选中范围只在本人可见记录里取 id，传别人的 id 也取不到（memosFor 按 user 过滤）
+      let memos = memosFor(user.id, {
         spaceId: body.spaceId,
-        days: days && days > 0 ? days : null,
         folderId: body.folderId ?? null,
+        memoIds: range === 'selected' ? selectedIds : undefined,
       });
-      const label =
-        days && days > 0 ? `最近 ${days} 天` : body.spaceId && body.spaceId.startsWith('g:') ? '群共享' : '全部记录';
-      const report = hasKey(aiDir(user.id))
-        ? await organizeWithLlm(aiDir(user.id), memos, label, days && days > 0 ? days : null)
-        : organizeLocal(memos, label, days && days > 0 ? days : null);
+      let label: string;
+      let days: number | null = null;
+      if (range) {
+        memos = filterByRange(memos, range, { selectedIds });
+        label = RANGE_LABEL[range];
+      } else {
+        // 旧客户端兼容：days 滚动窗口
+        days = body.days === null || body.days === undefined ? null : Number(body.days);
+        if (days && days > 0) {
+          const cutoff = Date.now() - days * 86400000;
+          memos = memos.filter((m) => m.createdAt >= cutoff);
+          label = `最近 ${days} 天`;
+        } else {
+          days = null;
+          label = body.spaceId?.startsWith('g:') ? '群共享' : '全部记录';
+        }
+      }
+      const report = await organizeStructured(aiDir(user.id), memos, {
+        label,
+        days,
+        kind,
+        template: typeof body.template === 'string' ? sanitizeTemplate(body.template, kind) : null,
+      });
       return json(res, 200, { report });
+    } catch (err) {
+      return json(res, 400, { error: (err as Error).message });
+    }
+  }
+
+  // 文件夹/标签建议：只返回建议，是否生效由用户在界面确认
+  if (pathname === '/api/ai/suggest' && req.method === 'POST') {
+    if (!user) return json(res, 401, { error: '未登录' });
+    try {
+      const body = JSON.parse(await readBody(req, 64 * 1024)) as { text?: string };
+      const text = typeof body.text === 'string' ? body.text.slice(0, 2000) : '';
+      if (!text.trim()) return json(res, 400, { error: '内容为空' });
+      const folders = store
+        .allRecords(user.id)
+        .filter((r) => r.entity === 'folder' && !r.deleted)
+        .map((r) => ({ id: r.id, name: String((r as Record<string, unknown>).name ?? '') }))
+        .filter((f) => f.name);
+      const history = memosFor(user.id, {}).filter((m) => m.folderId);
+      const suggestion = await suggestFolder(aiDir(user.id), text, folders, history);
+      return json(res, 200, { suggestion });
     } catch (err) {
       return json(res, 400, { error: (err as Error).message });
     }
@@ -622,7 +679,12 @@ const server = http.createServer(async (req, res) => {
       connection: 'keep-alive',
       'x-accel-buffering': 'no',
     });
-    const emit = (obj: unknown) => res.write(`data: ${JSON.stringify(obj)}\n\n`);
+    const emit = (obj: unknown) => {
+      if (!res.writableEnded) res.write(`data: ${JSON.stringify(obj)}\n\n`);
+    };
+    // 客户端点「停止」/断线时中止上游模型请求，不白烧 token
+    const upstream = new AbortController();
+    req.on('close', () => upstream.abort());
     const emitDelta = (text: string) => emit({ delta: text });
 
     try {
@@ -631,14 +693,17 @@ const server = http.createServer(async (req, res) => {
 
       if (cfg.apiKey) {
         // 模型路径：边收边转，前端拿到的就是真实增量
-        const refs = (await import('./ai.js')).retrieve(memos, messages[messages.length - 1]?.content ?? '', 6).map(
-          (m) => ({ id: m.id, text: m.text.slice(0, 40), createdAt: m.createdAt }),
-        );
-        const context = memos
-          .slice(0, 120)
-          .map((m, i) => `${i + 1}. [${new Date(m.createdAt).toLocaleDateString('zh-CN')}] ${m.text.replace(/\s+/g, ' ').slice(0, 160)}`)
+        const hits = retrieve(memos, messages[messages.length - 1]?.content ?? '', 6);
+        const refs = hits.map((m) => ({
+          id: m.id,
+          text: m.text.replace(/\s+/g, ' ').slice(0, 40),
+          createdAt: m.createdAt,
+        }));
+        // 上下文只给检索命中的记录，引用与回答依据严格对应
+        const context = hits
+          .map((m, i) => `${i + 1}. [${new Date(m.createdAt).toLocaleDateString('zh-CN')}] ${m.text.replace(/\s+/g, ' ').slice(0, 300)}`)
           .join('\n');
-        await chatStreamText(
+        const { usage } = await chatStreamText(
           aiDir(user.id),
           [
             {
@@ -649,13 +714,15 @@ const server = http.createServer(async (req, res) => {
             ...messages.map((m) => ({ role: m.role, content: m.content })),
           ],
           emitDelta,
+          { signal: upstream.signal },
         );
-        emit({ done: true, refs, engine: 'llm', model: cfg.model });
+        emit({ done: true, refs, engine: 'llm', model: cfg.model, usage });
       } else {
         const result = chatLocal(memos, messages);
         // 本地引擎一次算完，这里按节奏吐出来，让阅读像对话
         const chunks = result.answer.match(/[^\n]{1,18}\n?|[\n]/g) ?? [result.answer];
         for (const chunk of chunks) {
+          if (upstream.signal.aborted) break;
           emit({ delta: chunk });
           await new Promise((r) => setTimeout(r, 16));
         }
