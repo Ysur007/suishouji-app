@@ -22,12 +22,21 @@
   --bubble-them: #ffffff;
   --bubble-me: #0a0a0a;
 
-  /* 文字 */
+  /* 文字：ink-3/ink-4 也要过 WCAG AA（小字 4.5:1）。
+     ink-4 #666 在白底 5.74:1、画布 #f2f2f2 上 5.13:1、最深画布 #e9e9e9 上 4.73:1 */
   --ink: #0a0a0a;
   --ink-2: #3d3d3d;
-  --ink-3: #707070;
-  --ink-4: #a3a3a3;
+  --ink-3: #4d4d4d;
+  --ink-4: #666666;
   --on-ink: #ffffff;
+  /* 半透明墨色（hover 填充/描边）走 rgb 三元组，深色下自动翻面 */
+  --ink-rgb: 10, 10, 10;
+  --surface-rgb: 255, 255, 255;
+  --canvas-glow: #fbfbfb;
+  --rail-bg: #ebebeb;
+  /* 浮层（菜单/Toast）：浅色下是黑底白字，深色下翻成浅底深字，语义不变 */
+  --float-bg: rgba(10, 10, 10, 0.94);
+  --float-ink: #ffffff;
 
   /* 线条：高对比下线条要看得见 */
   --line: rgba(10, 10, 10, 0.12);
@@ -100,7 +109,7 @@ body::before {
   position: fixed;
   inset: 0;
   pointer-events: none;
-  background: radial-gradient(120% 62% at 50% -14%, #fbfbfb 0%, rgba(251, 251, 251, 0) 58%);
+  background: radial-gradient(120% 62% at 50% -14%, var(--canvas-glow) 0%, transparent 58%);
   z-index: 0;
 }
 
@@ -124,8 +133,8 @@ textarea {
 }
 
 ::selection {
-  background: #0a0a0a;
-  color: #ffffff;
+  background: var(--ink);
+  color: var(--on-ink);
 }
 
 h1,
@@ -140,18 +149,68 @@ p {
   height: 10px;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(0, 0, 0, 0.18);
+  background: rgba(var(--ink-rgb), 0.22);
   border-radius: 999px;
   border: 3px solid transparent;
   background-clip: content-box;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(0, 0, 0, 0.32);
+  background: rgba(var(--ink-rgb), 0.38);
   background-clip: content-box;
   border: 3px solid transparent;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
+}
+
+
+/* ------------------------------------------------------------------ *
+ * 深色：同一套灰阶语义整体翻面。
+ * 黑 = 选中/主操作/自己写的，在深色下变成「亮 = 选中/自己」，
+ * 气泡仍是自己与别人一亮一暗可区分；安静感不变。
+ * 手动选择由 html[data-theme] 决定（src/lib/theme.ts），
+ * 跟随系统时由 theme-init 按 prefers-color-scheme 写入同一属性。
+ * ------------------------------------------------------------------ */
+
+:root[data-theme='dark'] {
+  --canvas: #111111;
+  --canvas-deep: #0a0a0a;
+  --surface: #1c1c1e;
+  --surface-2: #232326;
+  --surface-3: #2c2c2f;
+
+  --bubble-them: #26262a;
+  --bubble-me: #f5f5f5;
+
+  /* ink-4 #a3a3a3 在画布 7.4:1、surface 6.7:1、surface-3 5.5:1，均过 AA */
+  --ink: #f5f5f5;
+  --ink-2: #d6d6d6;
+  --ink-3: #b8b8b8;
+  --ink-4: #a3a3a3;
+  --on-ink: #0a0a0a;
+  --ink-rgb: 245, 245, 245;
+  --surface-rgb: 28, 28, 30;
+  --canvas-glow: #1e1e20;
+  --rail-bg: #161617;
+  --float-bg: rgba(245, 245, 245, 0.94);
+  --float-ink: #0a0a0a;
+
+  --line: rgba(255, 255, 255, 0.14);
+  --line-strong: rgba(255, 255, 255, 0.28);
+  --line-on-dark: rgba(0, 0, 0, 0.18);
+
+  --accent: #f5f5f5;
+  --accent-2: #d4d4d4;
+  --accent-wash: #2e2e33;
+  --ok: #f5f5f5;
+
+  --shadow-xs: 0 1px 1px rgba(0, 0, 0, 0.3);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35), 0 6px 16px -12px rgba(0, 0, 0, 0.7);
+  --shadow-md: 0 1px 2px rgba(0, 0, 0, 0.4), 0 14px 34px -20px rgba(0, 0, 0, 0.8);
+  --shadow-lg: 0 2px 6px rgba(0, 0, 0, 0.45), 0 32px 64px -32px rgba(0, 0, 0, 0.9);
+  --shadow-float: 0 1px 1px rgba(0, 0, 0, 0.35), 0 20px 40px -24px rgba(0, 0, 0, 0.85);
+
+  color-scheme: dark;
 }
 
 @media (prefers-reduced-motion: reduce) {

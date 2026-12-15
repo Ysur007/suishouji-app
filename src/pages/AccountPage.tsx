@@ -19,6 +19,7 @@ import { navigate } from '../lib/router';
 import { liveMemos, useApp } from '../lib/store';
 import { useAi } from '../lib/aiui';
 import { useUI } from '../lib/ui';
+import { useThemePref, type ThemePref } from '../lib/theme';
 import { IconChevron, IconPlus, IconUser, IconUsers } from '../components/Icons';
 import { SyncBadge } from '../components/SyncBadge';
 import { ConfirmBar } from '../components/ConfirmBar';
@@ -43,6 +44,7 @@ export function AccountPage() {
   const openSheet = useUI((s) => s.open);
   const aiStatus = useAi((s) => s.status);
   const refreshAi = useAi((s) => s.refreshStatus);
+  const [themePref, setThemePref] = useThemePref();
 
   // 这页要显示引擎状态，进页面时主动取一次（其他页面也是这么做的）
   useEffect(() => {
@@ -364,6 +366,34 @@ export function AccountPage() {
                   onCancel={() => setConfirmClear(false)}
                 />
               ) : null}
+            </Section>
+
+            <Section className="sec--appearance" title="外观">
+              <div className="row row--static">
+                <span className="row__main">
+                  <span className="row__label">深色模式</span>
+                  <span className="row__sub">跟随系统，或固定浅色 / 深色，只影响这台设备</span>
+                </span>
+                <span className="themeSeg" role="group" aria-label="外观">
+                  {(
+                    [
+                      ['system', '跟随系统'],
+                      ['light', '浅色'],
+                      ['dark', '深色'],
+                    ] as Array<[ThemePref, string]>
+                  ).map(([value, label]) => (
+                    <button
+                      key={value}
+                      className="themeSeg__btn"
+                      data-active={themePref === value}
+                      aria-pressed={themePref === value}
+                      onClick={() => setThemePref(value)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </span>
+              </div>
             </Section>
 
             <Section className="sec--device" title="本机与服务">
