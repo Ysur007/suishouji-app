@@ -6,6 +6,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { Store } from './store.js';
 import { MAX_BLOB_BYTES } from './blobs.js';
 import { AuthRateLimiter, isAllowedOrigin } from './guard.js';
+import { applySecurityHeaders } from './security.js';
 import type { ClientMessage, Op, Peer, ServerMessage } from './types.js';
 import {
   chatLocal,
@@ -125,6 +126,7 @@ const MIME: Record<string, string> = {
   '.ico': 'image/x-icon',
   '.woff2': 'font/woff2',
   '.txt': 'text/plain; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
 };
 
 function json(res: ServerResponse, code: number, body: unknown) {
@@ -241,6 +243,7 @@ function memosFor(
 }
 
 const server = http.createServer(async (req, res) => {
+  applySecurityHeaders(res);
   // CORS 只放行同源与移动端壳（https://localhost 等）/ 本地开发来源，不再 *
   const origin = req.headers.origin;
   const corsAllowed = isAllowedOrigin(origin, req.headers.host);

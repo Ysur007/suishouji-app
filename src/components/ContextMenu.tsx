@@ -1,4 +1,5 @@
 import { AnimatePresence, motion } from 'framer-motion';
+import { useFocusTrap } from '../lib/focus';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 
 export interface MenuAction {
@@ -20,6 +21,7 @@ const WIDTH = 292;
 
 export function ContextMenu({ x, y, actions, onClose }: ContextMenuProps) {
   const ref = useRef<HTMLDivElement>(null);
+  useFocusTrap(ref, true, 'first');
   const [pos, setPos] = useState({ left: x - WIDTH / 2, top: y + 10, origin: '50% 0%' });
 
   useLayoutEffect(() => {

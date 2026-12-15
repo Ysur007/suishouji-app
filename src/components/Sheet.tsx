@@ -1,13 +1,16 @@
 import { AnimatePresence, motion } from 'framer-motion';
-import { useEffect, type ReactNode } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
 import { IconClose } from './Icons';
 import { useUI } from '../lib/ui';
+import { useFocusTrap } from '../lib/focus';
 
 /**
  * 只负责「外壳 + 动画 + 关闭手势」。
  * 真正的 AnimatePresence 放在 SheetHost，卸载时才能播完退场动画。
  */
 export function SheetFrame({ onClose, children }: { onClose: () => void; children: ReactNode }) {
+  const sheetRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(sheetRef);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
@@ -31,6 +34,7 @@ export function SheetFrame({ onClose, children }: { onClose: () => void; childre
       />
       <div className="sheet-dock">
         <motion.div
+          ref={sheetRef}
           className="sheet"
           role="dialog"
           aria-modal="true"
@@ -55,6 +59,8 @@ export function SheetFrame({ onClose, children }: { onClose: () => void; childre
 }
 
 export function Lightbox({ src, onClose }: { src: string | null; onClose: () => void }) {
+  const boxRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(boxRef, Boolean(src));
   useEffect(() => {
     if (!src) return;
     const onKey = (e: KeyboardEvent) => {
@@ -68,6 +74,7 @@ export function Lightbox({ src, onClose }: { src: string | null; onClose: () => 
     <AnimatePresence>
       {src && (
         <motion.div
+          ref={boxRef}
           className="lightbox"
           role="dialog"
           aria-modal="true"
