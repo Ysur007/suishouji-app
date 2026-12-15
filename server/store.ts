@@ -1,9 +1,12 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { BlobFiles, MAX_BLOB_BYTES, blobHash, isBlobHash, parseImageDataUrl, sniffImageMime } from './blobs.js';
 import type {
+  BlobRow,
   GroupPublic,
   GroupRow,
+  ImageRef,
   Op,
   PublicUser,
   StoredOp,
@@ -22,6 +25,8 @@ interface DB {
   /** 键：`${spaceId}|${entity}:${entityId}`，spaceId 为 `u:<userId>` 或 `g:<groupId>` */
   records: Record<string, StoredRecord>;
   ops: StoredOp[];
+  /** 图片 blob 元数据，键为 sha256；二进制在 data/blobs/<hash>。旧库没有此字段 */
+  blobs: Record<string, BlobRow>;
 }
 
 const MAX_OPS = 8000;
@@ -90,17 +95,22 @@ const recordKey = (spaceId: string, entity: string, entityId: string) => `${spac
 export class Store {
   private db: DB;
   private file: string;
+  private blobs: BlobFiles;
   private saveTimer: NodeJS.Timeout | null = null;
   private dirty = false;
   private seen = new Set<string>();
   /** 每用户记录数 / 估算字节（配额用，启动时按个人空间播种，运行中增量维护） */
   private userRecordCounts = new Map<string, number>();
   private userBytes = new Map<string, number>();
+  /** 每用户拥有的 blob 字节（去重后按 owner 计一次，计入同一配额） */
+  private userBlobBytes = new Map<string, number>();
 
   constructor(dir: string) {
     fs.mkdirSync(dir, { recursive: true });
     this.file = path.join(dir, 'db.json');
+    this.blobs = new BlobFiles(dir);
     this.db = this.load();
+    this.migrateInlineImages();
     for (const op of this.db.ops) this.seen.add(op.id);
     for (const record of Object.values(this.db.records)) {
       if (!record.spaceId.startsWith('u:')) continue;
@@ -110,6 +120,11 @@ export class Store {
         userId,
         (this.userBytes.get(userId) ?? 0) + Buffer.byteLength(JSON.stringify(record)),
       );
+    }
+    for (const row of Object.values(this.db.blobs)) {
+      for (const owner of row.owners) {
+        this.userBlobBytes.set(owner, (this.userBlobBytes.get(owner) ?? 0) + row.size);
+      }
     }
     // 旧版本数据刚迁移完，尽早在磁盘上落成新结构
     if (this.dirty) this.scheduleSave();
@@ -127,7 +142,7 @@ export class Store {
       raw = fs.readFileSync(this.file, 'utf8');
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-        return { v: 3, seq: 0, minSeq: 0, users: {}, tokens: {}, groups: {}, records: {}, ops: [] };
+        return { v: 3, seq: 0, minSeq: 0, users: {}, tokens: {}, groups: {}, records: {}, ops: [], blobs: {} };
       }
       throw new Error(
         `[store] 读取数据文件失败：${this.file}（${(err as Error).message}）。` +
@@ -170,13 +185,14 @@ export class Store {
         groups: {},
         records,
         ops,
+        blobs: db.blobs,
       };
     }
 
     if (parsed.v === 1) {
       // v1 是无账号概念的远古格式，历史上就是忽略旧记录升级；保持原行为
       console.warn('[store] 检测到 v1 数据（无账号概念），已忽略旧记录并升级到 v3');
-      return { v: 3, seq: 0, minSeq: 0, users: {}, tokens: {}, groups: {}, records: {}, ops: [] };
+      return { v: 3, seq: 0, minSeq: 0, users: {}, tokens: {}, groups: {}, records: {}, ops: [], blobs: {} };
     }
 
     throw this.corruptError(`未知的数据版本 v=${String(parsed.v)}`);
@@ -209,6 +225,7 @@ export class Store {
     if (parsed.tokens !== undefined && !isPlainObject(parsed.tokens)) bad('tokens');
     if (parsed.groups !== undefined && !isPlainObject(parsed.groups)) bad('groups');
     if (parsed.ops !== undefined && !Array.isArray(parsed.ops)) bad('ops');
+    if (parsed.blobs !== undefined && !isPlainObject(parsed.blobs)) bad('blobs');
     const seq = parsed.seq === undefined ? 0 : Number(parsed.seq);
     const minSeq = parsed.minSeq === undefined ? seq : Number(parsed.minSeq);
     if (!Number.isFinite(seq) || !Number.isFinite(minSeq)) bad('seq/minSeq');
@@ -221,6 +238,7 @@ export class Store {
       groups: (parsed.groups ?? {}) as DB['groups'],
       records: parsed.records as DB['records'],
       ops: (parsed.ops ?? []) as DB['ops'],
+      blobs: (parsed.blobs ?? {}) as DB['blobs'],
     };
   }
 
@@ -589,6 +607,127 @@ export class Store {
     return row && !row.deleted ? [...row.members] : [];
   }
 
+  /* ----------------------------- 图片 blob ----------------------------- */
+
+  /**
+   * 存量迁移：把记录与 Op 日志里的旧 base64 图片抽取成 blob 文件，
+   * 原地替换为引用。启动时跑一次，之后 db.json / 快照 / 增量都不再带 base64。
+   * 抽取失败（格式坏/超限/写盘失败）的保留原样并打日志，不阻断启动。
+   */
+  private migrateInlineImages() {
+    let migrated = 0;
+    const convert = (images: unknown, spaceId: string): unknown => {
+      if (!Array.isArray(images)) return images;
+      let changed = false;
+      const next = images.map((img) => {
+        const parsed = parseImageDataUrl(img);
+        if (!parsed) return img;
+        try {
+          const ref = this.ingestBlob(parsed.data, parsed.mime, { spaceId });
+          changed = true;
+          migrated += 1;
+          return ref;
+        } catch (err) {
+          console.error('[store] 旧图片抽取为 blob 失败，保留原样', err);
+          return img;
+        }
+      });
+      return changed ? next : images;
+    };
+    for (const record of Object.values(this.db.records)) {
+      if (record.entity === 'memo') record.images = convert(record.images, record.spaceId);
+    }
+    for (const op of this.db.ops) {
+      if (op.entity === 'memo' && op.data) {
+        op.data = { ...op.data, images: convert(op.data.images, op.spaceId) };
+      }
+    }
+    if (migrated) {
+      console.log(`[store] 已把 ${migrated} 张内嵌 base64 图片迁移为 blob 文件`);
+      this.dirty = true;
+    }
+  }
+
+  /**
+   * 把一份图片字节登记为 blob（内容寻址去重），并按需授予 owner / space 访问权。
+   * 配额按 owner 去重计数：同一用户重复上传同一张图不重复占配额。
+   */
+  private ingestBlob(
+    data: Buffer,
+    mime: string,
+    grant: { ownerId?: string; spaceId?: string },
+  ): ImageRef {
+    const hash = blobHash(data);
+    let row = this.db.blobs[hash];
+    if (!row) {
+      row = { mime, size: data.length, owners: [], spaces: [], createdAt: Date.now() };
+      this.db.blobs[hash] = row;
+    }
+    this.blobs.write(hash, data);
+    if (grant.ownerId && !row.owners.includes(grant.ownerId)) {
+      row.owners.push(grant.ownerId);
+      this.userBlobBytes.set(
+        grant.ownerId,
+        (this.userBlobBytes.get(grant.ownerId) ?? 0) + row.size,
+      );
+    }
+    if (grant.spaceId && !row.spaces.includes(grant.spaceId)) row.spaces.push(grant.spaceId);
+    this.dirty = true;
+    return { blob: hash, mime: row.mime, size: row.size };
+  }
+
+  /**
+   * 客户端先传 blob 再发引用 Op 的上传入口。
+   * 校验顺序：大小 → 魔数 → hash 与内容一致 → 配额（仅新 owner 计）。
+   */
+  putBlob(
+    userId: string,
+    hash: string,
+    data: Buffer,
+  ): { ok: true; ref: ImageRef; existed: boolean } | { ok: false; error: string; code: number } {
+    if (!isBlobHash(hash)) return { ok: false, error: 'blob hash 不合法', code: 400 };
+    if (!data.length || data.length > MAX_BLOB_BYTES) {
+      return { ok: false, error: `图片大小需在 1B–${MAX_BLOB_BYTES / 1024 / 1024}MB 之间`, code: 413 };
+    }
+    const mime = sniffImageMime(data);
+    if (!mime) return { ok: false, error: '只支持 JPEG/PNG/WebP/GIF 图片', code: 415 };
+    if (blobHash(data) !== hash) return { ok: false, error: 'blob hash 与内容不一致', code: 400 };
+
+    const existing = this.db.blobs[hash];
+    const alreadyOwned = existing?.owners.includes(userId) ?? false;
+    if (!alreadyOwned) {
+      const used = (this.userBytes.get(userId) ?? 0) + (this.userBlobBytes.get(userId) ?? 0);
+      if (used + data.length > MAX_BYTES_PER_USER) {
+        return { ok: false, error: '数据量已达上限', code: 413 };
+      }
+    }
+    const ref = this.ingestBlob(data, mime, { ownerId: userId });
+    this.scheduleSave();
+    return { ok: true, ref, existed: Boolean(existing) };
+  }
+
+  /** 该用户能否读这个 blob：上传者本人，或任一被授权空间的成员 */
+  canReadBlob(userId: string, hash: string): boolean {
+    const row = this.db.blobs[hash];
+    if (!row) return false;
+    if (row.owners.includes(userId)) return true;
+    const spaces = this.spacesOf(userId);
+    return row.spaces.some((space) => spaces.has(space));
+  }
+
+  readBlob(
+    userId: string,
+    hash: string,
+  ): { data: Buffer; mime: string; size: number } | { error: string; code: number } {
+    if (!isBlobHash(hash)) return { error: 'blob hash 不合法', code: 400 };
+    const row = this.db.blobs[hash];
+    // 不存在与无权都回 404：不通过状态码泄露「这张图存在」
+    if (!row || !this.canReadBlob(userId, hash)) return { error: '图片不存在', code: 404 };
+    const data = this.blobs.read(hash);
+    if (!data) return { error: '图片文件缺失（data/blobs 未随 db.json 一起备份？）', code: 404 };
+    return { data, mime: row.mime, size: data.length };
+  }
+
   /* ----------------------------- 数据 ----------------------------- */
 
   applyMany(ops: Op[], userId: string): StoredOp[] {
@@ -668,8 +807,29 @@ export class Store {
           return { error: `图片最多 ${MAX_IMAGES_PER_MEMO} 张` };
         }
         for (const img of data.images) {
-          if (typeof img !== 'string' || img.length > MAX_IMAGE_CHARS) {
-            return { error: '单张图片数据过大' };
+          if (typeof img === 'string') {
+            // 旧客户端的内嵌 base64：接受后由服务端抽取为 blob 再落库
+            if (img.length > MAX_IMAGE_CHARS || !parseImageDataUrl(img)) {
+              return { error: '图片数据不合法或过大' };
+            }
+          } else if (isPlainObject(img)) {
+            // 新格式引用：{ blob: sha256, mime, size, width?, height? }
+            if (!isBlobHash(img.blob)) return { error: '图片引用 hash 不合法' };
+            if (!['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(String(img.mime))) {
+              return { error: '图片类型不支持' };
+            }
+            const size = Number(img.size);
+            if (!Number.isFinite(size) || size <= 0 || size > MAX_BLOB_BYTES) {
+              return { error: '图片大小不合法' };
+            }
+            for (const dim of ['width', 'height'] as const) {
+              if (img[dim] !== undefined) {
+                const v = Number(img[dim]);
+                if (!Number.isFinite(v) || v <= 0 || v > 20000) return { error: '图片尺寸不合法' };
+              }
+            }
+          } else {
+            return { error: '图片数据不合法' };
           }
         }
       }
@@ -685,10 +845,67 @@ export class Store {
     if (isNewRecord && (this.userRecordCounts.get(userId) ?? 0) >= MAX_RECORDS_PER_USER) {
       return { error: `记录数已达上限（${MAX_RECORDS_PER_USER} 条）` };
     }
-    if ((this.userBytes.get(userId) ?? 0) + bytes > MAX_BYTES_PER_USER) {
+    if (
+      (this.userBytes.get(userId) ?? 0) + (this.userBlobBytes.get(userId) ?? 0) + bytes >
+      MAX_BYTES_PER_USER
+    ) {
       return { error: '数据量已达上限' };
     }
     return { bytes };
+  }
+
+  /**
+   * 接受 Op 前把图片归一化为引用：
+   * - 旧 base64 字符串 → 抽取落盘为 blob，替换为引用（旧客户端/导入/游客合并都走这条）；
+   * - 引用 → 必须已上传且引用者有权读（或本记录原本就带着它），通过后给目标空间授权，
+   *   群成员才能取图。猜 hash 引用别人的图会在这里被拒，不会因此获得授权。
+   */
+  private normalizeOpImages(
+    op: Op,
+    userId: string,
+    existing: StoredRecord | undefined,
+  ): { op: Op } | { error: string } {
+    if (op.kind !== 'put' || !op.data || !Array.isArray(op.data.images)) return { op };
+    const spaceId = op.spaceId || `u:${userId}`;
+    const existingHashes = new Set(
+      (Array.isArray(existing?.images) ? existing.images : [])
+        .filter((img): img is ImageRef => isPlainObject(img) && isBlobHash(img.blob))
+        .map((img) => img.blob),
+    );
+    const images: ImageRef[] = [];
+    for (const img of op.data.images as unknown[]) {
+      if (typeof img === 'string') {
+        const parsed = parseImageDataUrl(img);
+        if (!parsed) return { error: '图片数据不合法或过大' };
+        try {
+          images.push(this.ingestBlob(parsed.data, parsed.mime, { ownerId: userId, spaceId }));
+        } catch (err) {
+          return { error: `图片保存失败：${(err as Error).message}` };
+        }
+        continue;
+      }
+      const ref = img as ImageRef;
+      const row = this.db.blobs[ref.blob];
+      if (!row || !this.blobs.exists(ref.blob)) {
+        return { error: '图片尚未上传完成，请重试' };
+      }
+      if (!this.canReadBlob(userId, ref.blob) && !existingHashes.has(ref.blob)) {
+        return { error: '无权引用这张图片' };
+      }
+      if (!row.spaces.includes(spaceId)) {
+        row.spaces.push(spaceId);
+        this.dirty = true;
+      }
+      // 以服务端元数据为准回写 mime/size，客户端报的尺寸只留宽高
+      images.push({
+        blob: ref.blob,
+        mime: row.mime,
+        size: row.size,
+        ...(ref.width ? { width: Number(ref.width) } : {}),
+        ...(ref.height ? { height: Number(ref.height) } : {}),
+      });
+    }
+    return { op: { ...op, data: { ...op.data, images } } };
   }
 
   private apply(
@@ -714,6 +931,10 @@ export class Store {
       this.seen.add(op.id);
       return { stored: null };
     }
+
+    const normalized = this.normalizeOpImages(op, userId, existing);
+    if ('error' in normalized) return { stored: null, error: normalized.error };
+    op = normalized.op;
 
     this.seen.add(op.id);
     this.db.seq += 1;
@@ -802,6 +1023,24 @@ export class Store {
 
     const groups = this.groupsOf(userId).filter((g) => !spaceId || `g:${g.id}` === spaceId);
 
+    // 备份必须自包含：记录里是引用，图片字节以 base64 放在 blobs 段，
+    // 导入时客户端先把它们存回本地/上传，引用才能恢复。旧内嵌图片仍在 records 里。
+    const blobs: Record<string, { mime: string; size: number; data: string }> = {};
+    const missingBlobs: string[] = [];
+    for (const record of records) {
+      if (!Array.isArray(record.images)) continue;
+      for (const img of record.images as unknown[]) {
+        if (!isPlainObject(img) || !isBlobHash(img.blob) || blobs[img.blob]) continue;
+        const data = this.blobs.read(img.blob);
+        const row = this.db.blobs[img.blob];
+        if (!data || !row) {
+          if (!missingBlobs.includes(img.blob)) missingBlobs.push(img.blob);
+          continue;
+        }
+        blobs[img.blob] = { mime: row.mime, size: data.length, data: data.toString('base64') };
+      }
+    }
+
     return {
       version: 3,
       exportedAt: new Date().toISOString(),
@@ -809,6 +1048,8 @@ export class Store {
       scope: { spaceId: spaceId ?? 'all', days: days || null },
       groups,
       records,
+      blobs,
+      ...(missingBlobs.length ? { missingBlobs } : {}),
     };
   }
 

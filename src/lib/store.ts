@@ -1,10 +1,11 @@
 import { create } from 'zustand';
 import { apiLogout, clearAuth, readAuth, writeAuth, type AuthState, type AuthUser } from './auth';
 import { fetchAllRecords, fetchMemo } from './api';
+import { dataUrlToRef, importBlobs } from './blob';
 import { emitAuthChange, emitOp } from './bus';
-import { debounce, idbDel, idbGet, idbSet } from './idb';
+import { debounce, idbDel, idbDelPrefix, idbGet, idbSet } from './idb';
 import { configureClock, nextHLC, observeHLC } from './hlc';
-import type { Folder, GlyphKey, Group, Memo, Op, Peer, SyncState, Tab, Toast, ToneKey } from './types';
+import type { Folder, GlyphKey, Group, Memo, MemoImage, Op, Peer, SyncState, Tab, Toast, ToneKey } from './types';
 
 const uid = () =>
   typeof crypto !== 'undefined' && 'randomUUID' in crypto
@@ -124,7 +125,7 @@ interface AppState {
   expireSession: () => Promise<void>;
   clearCache: () => Promise<void>;
 
-  addMemo: (input: { text: string; images?: string[]; folderId?: string | null }) => string;
+  addMemo: (input: { text: string; images?: MemoImage[]; folderId?: string | null }) => string;
   updateMemo: (
     id: string,
     patch: Partial<Pick<Memo, 'text' | 'folderId' | 'images' | 'pinned' | 'todoDone'>>,
@@ -154,7 +155,10 @@ interface AppState {
   setDeviceName: (name: string) => void;
   setSync: (patch: Partial<SyncState>) => void;
   setPeers: (peers: Peer[]) => void;
-  importData: (records: Array<Record<string, unknown>>) => number;
+  importData: (
+    records: Array<Record<string, unknown>>,
+    blobs?: Record<string, { mime: string; data: string }>,
+  ) => Promise<number>;
   notify: (text: string, tone?: 'default' | 'error') => void;
   dismissToast: () => void;
 }
@@ -171,6 +175,46 @@ const persist = debounce(() => {
 /** 立即写盘并等待完成：同步游标必须在这之后才能前进 */
 export async function persistNow(): Promise<void> {
   await writeState();
+}
+
+let migratingImages = false;
+
+/**
+ * 本机渐进迁移：旧快照/旧 Op 带来的 base64 图片转成本机 blob 引用，
+ * 之后 IndexedDB 快照不再带大字段。只改本机表示、不发 Op、不动 HLC；
+ * 服务端收到旧 Op 时也会抽取同一份字节（hash 相同），两边自然对齐。
+ */
+async function migrateLocalImages(): Promise<void> {
+  if (migratingImages) return;
+  const hasInline = Object.values(useApp.getState().memos).some((m) =>
+    m.images?.some((img) => typeof img === 'string' && img.startsWith('data:')),
+  );
+  if (!hasInline) return;
+  migratingImages = true;
+  try {
+    const memos = { ...useApp.getState().memos };
+    let changed = false;
+    for (const memo of Object.values(memos)) {
+      if (!memo.images?.some((img) => typeof img === 'string')) continue;
+      const images: MemoImage[] = [];
+      for (const img of memo.images) {
+        if (typeof img === 'string') {
+          const ref = await dataUrlToRef(img);
+          images.push(ref ?? img);
+          if (ref) changed = true;
+        } else {
+          images.push(img);
+        }
+      }
+      memos[memo.id] = { ...memo, images };
+    }
+    if (changed) {
+      useApp.setState({ memos });
+      persist();
+    }
+  } finally {
+    migratingImages = false;
+  }
 }
 
 let repairing = false;
@@ -276,6 +320,7 @@ export const useApp = create<AppState>((set, get) => ({
       ready: true,
       sync: { status: auth ? 'connecting' : 'guest', peers: [], pending: 0, lastAt: 0 },
     });
+    void migrateLocalImages();
   },
 
   /**
@@ -389,6 +434,7 @@ export const useApp = create<AppState>((set, get) => ({
       groups: {},
     });
     await idbSet(stateKey(bucket), emptySnapshot());
+    await idbDelPrefix('blob:');
     if (bucket !== 'guest') await idbDel(seqKey(bucket));
     localStorage.removeItem(LS.last);
     localStorage.removeItem(LS.lastUser);
@@ -624,7 +670,10 @@ export const useApp = create<AppState>((set, get) => ({
 
     if (!changed && Object.keys(remoteHits).length === Object.keys(s.remoteHits).length) return;
     set({ memos, folders, remoteHits });
-    if (changed) persist();
+    if (changed) {
+      persist();
+      void migrateLocalImages();
+    }
   },
 
   applySnapshot(records) {
@@ -643,6 +692,7 @@ export const useApp = create<AppState>((set, get) => ({
     }
     set({ memos, folders });
     persist();
+    void migrateLocalImages();
   },
 
   async ensureMemo(id) {
@@ -677,7 +727,9 @@ export const useApp = create<AppState>((set, get) => ({
   },
 
   /** 从备份文件恢复：重新盖上新的 HLC 再广播，等同于「以备份为准重放一次」 */
-  importData(records) {
+  async importData(records, blobs) {
+    // 先把备份里的图片字节存回本机缓存，引用才有落点；同步发 Op 前会再上传服务端
+    await importBlobs(blobs);
     const memos = { ...get().memos };
     const folders = { ...get().folders };
     let count = 0;
@@ -707,7 +759,7 @@ export const useApp = create<AppState>((set, get) => ({
           id,
           authorId: String(raw.authorId ?? raw.hlc?.toString().split('-')[2] ?? get().clientId),
           text: String(raw.text ?? ''),
-          images: Array.isArray(raw.images) ? (raw.images as string[]) : [],
+          images: Array.isArray(raw.images) ? (raw.images as MemoImage[]) : [],
           folderId: (raw.folderId as string | null) ?? null,
           pinned: Boolean(raw.pinned),
           createdAt: Number(raw.createdAt ?? now),

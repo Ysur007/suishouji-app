@@ -8,9 +8,10 @@
  */
 
 import { readAuth } from './auth';
+import { imageBytes } from './blob';
 import { apiUrl } from './endpoint';
 import { downloadJson } from './format';
-import type { Folder, Memo } from './types';
+import { isImageRef, type Folder, type Memo } from './types';
 
 type Notify = (text: string, tone?: 'default' | 'error') => void;
 
@@ -36,7 +37,7 @@ function scopeLabel(scope?: ExportScope) {
     .join(' · ');
 }
 
-export function exportLocalBackup(
+export async function exportLocalBackup(
   memos: Record<string, Memo>,
   folders: Record<string, Folder>,
   notify: Notify,
@@ -57,17 +58,35 @@ export function exportLocalBackup(
     entity: 'text' in r ? 'memo' : 'folder',
   }));
 
+  // 记录里是图片引用，备份必须自包含：把图片字节放进 blobs 段（base64），
+  // 导入时先存回本机缓存。旧内嵌 base64 仍在记录里，不重复进 blobs。
+  const blobs: Record<string, { mime: string; size: number; data: string }> = {};
+  let missing = 0;
+  for (const memo of memoList) {
+    for (const image of memo.images ?? []) {
+      if (!isImageRef(image) || blobs[image.blob]) continue;
+      const bytes = await imageBytes(image);
+      if (!bytes) {
+        missing += 1;
+        continue;
+      }
+      blobs[image.blob] = { mime: bytes.mime, size: image.size, data: bytes.data };
+    }
+  }
+
   downloadJson(`suishouji${scopeSuffix(scope) ? `-${scopeSuffix(scope)}` : ''}-${stamp()}.json`, {
     version: 1,
     exportedAt: new Date().toISOString(),
     scope: scope ?? null,
     records,
+    blobs,
   });
   notify(
     records.length
-      ? `已导出 ${records.length} 条${scopeLabel(scope) ? `（${scopeLabel(scope)}）` : ''}`
+      ? `已导出 ${records.length} 条${scopeLabel(scope) ? `（${scopeLabel(scope)}）` : ''}` +
+          (missing ? `，但有 ${missing} 张图片本机没有缓存且取不到，未包含在备份里` : '')
       : '这个范围里没有可导出的记录',
-    records.length ? 'default' : 'error',
+    records.length && !missing ? 'default' : 'error',
   );
 }
 

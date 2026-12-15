@@ -81,12 +81,15 @@ export function AccountPage() {
 
   const importFile = async (file: File) => {
     try {
-      const parsed = JSON.parse(await file.text()) as { records?: Array<Record<string, unknown>> };
+      const parsed = JSON.parse(await file.text()) as {
+        records?: Array<Record<string, unknown>>;
+        blobs?: Record<string, { mime: string; data: string }>;
+      };
       if (!parsed.records?.length) {
         notify('这个文件里没有可导入的记录', 'error');
         return;
       }
-      notify(`已导入 ${importData(parsed.records)} 条记录`);
+      notify(`已导入 ${await importData(parsed.records, parsed.blobs)} 条记录`);
     } catch {
       notify('文件解析失败', 'error');
     }

@@ -5,6 +5,7 @@ import { folderName, liveMemos, useApp } from '../lib/store';
 import { buildTimeline } from '../lib/timeline';
 import { useUI } from '../lib/ui';
 import { IconArrowDown, IconFolder, IconImage, IconPin } from './Icons';
+import { MemoImage } from './MemoImage';
 import { SyncBadge } from './SyncBadge';
 import { Topbar } from './Topbar';
 
@@ -151,8 +152,8 @@ export function TimelineView() {
 
                             {node.memo.images.length > 0 && (
                               <div className="tl-node__imgs">
-                                {node.memo.images.slice(0, 3).map((src, i) => (
-                                  <img key={i} src={src} alt="" loading="lazy" />
+                                {node.memo.images.slice(0, 3).map((image, i) => (
+                                  <MemoImage key={i} image={image} />
                                 ))}
                                 {node.memo.images.length > 3 && (
                                   <span className="tl-node__more">+{node.memo.images.length - 3}</span>

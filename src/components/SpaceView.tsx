@@ -6,6 +6,7 @@ import { useUI } from '../lib/ui';
 import { MenuHost, useMenu } from './ContextMenu';
 import { IconFolder, IconMore, IconPin, IconSearch } from './Icons';
 import { memoActions } from './memoActions';
+import { MemoImage } from './MemoImage';
 import { SyncBadge } from './SyncBadge';
 import { Topbar } from './Topbar';
 
@@ -204,13 +205,11 @@ function Card({
 
       {memo.images.length > 0 && (
         <div className="card__imgs">
-          {memo.images.slice(0, 3).map((src, i) => (
-            <img
+          {memo.images.slice(0, 3).map((image, i) => (
+            <MemoImage
               key={i}
-              src={src}
-              alt=""
-              loading="lazy"
-              onClick={(e) => {
+              image={image}
+              onClick={(src, e) => {
                 e.stopPropagation();
                 onImage(src);
               }}
