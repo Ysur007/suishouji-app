@@ -5,22 +5,27 @@
  * 每一句都要能落到具体某一条上。
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
-import { friendlyError, organize, type OrganizeReport } from '../lib/ai';
+import {
+  friendlyError,
+  organize,
+  suggestFolder,
+  type FolderSuggestion,
+  type OrganizeKind,
+  type OrganizeReport,
+  type RangePreset,
+} from '../lib/ai';
+import { formatUsage, KIND_META, ORGANIZE_KINDS, RANGE_LABEL } from '../lib/ai-organize';
+import { loadTemplate, saveTemplate } from '../lib/reports';
 import { EngineTag } from '../components/EngineTag';
 import { useAi } from '../lib/aiui';
-import { liveMemos, useApp } from '../lib/store';
+import { liveFolders, liveMemos, useApp } from '../lib/store';
 import { useUI } from '../lib/ui';
 import { IconCheck, IconSpark } from '../components/Icons';
 import { LoginGate } from '../components/LoginGate';
 
-const RANGES: Array<{ label: string; days: number | null }> = [
-  { label: '最近 7 天', days: 7 },
-  { label: '最近 30 天', days: 30 },
-  { label: '最近 90 天', days: 90 },
-  { label: '全部', days: null },
-];
+const RANGES: RangePreset[] = ['today', 'week', 'month', 'all', 'selected'];
 
 function dayLabel(ts: number) {
   const d = new Date(ts);
@@ -44,7 +49,15 @@ export function OrganizePage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [scope, setScope] = useState<'space' | 'all'>('space');
-  const [days, setDays] = useState<number | null>(30);
+  const [kind, setKind] = useState<OrganizeKind>('topics');
+  const [range, setRange] = useState<RangePreset>('week');
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [showTemplate, setShowTemplate] = useState(false);
+  const [template, setTemplate] = useState('');
+  const abortRef = useRef<AbortController | null>(null);
+  const folders = useApp((s) => s.folders);
+  const addMemo = useApp((s) => s.addMemo);
+  const updateMemo = useApp((s) => s.updateMemo);
 
   useEffect(() => {
     load(bucket);
@@ -62,21 +75,47 @@ export function OrganizePage() {
   );
 
   const groupName = activeSpace.startsWith('g:') ? groups[activeSpace.slice(2)]?.name : null;
-  const localCount = liveMemos(memos).filter((m) => (m.spaceId ?? bucket) === activeSpace).length;
+  const spaceMemos = useMemo(
+    () =>
+      liveMemos(memos)
+        .filter((m) => (m.spaceId ?? bucket) === activeSpace && m.text.trim())
+        .sort((a, b) => b.createdAt - a.createdAt),
+    [memos, bucket, activeSpace],
+  );
+  const localCount = spaceMemos.length;
+
+  // 模板按类型加载本机保存的版本
+  useEffect(() => {
+    setTemplate(loadTemplate(bucket, kind));
+  }, [bucket, kind]);
 
   const run = async () => {
+    if (range === 'selected' && selectedIds.size === 0) {
+      setError('先在下面勾选要整理的记录');
+      return;
+    }
     setBusy(true);
     setError(null);
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
     try {
-      const { report: next } = await organize({
-        spaceId: scope === 'space' ? activeSpace : undefined,
-        days,
-      });
+      const { report: next } = await organize(
+        {
+          spaceId: scope === 'space' ? activeSpace : undefined,
+          kind,
+          range,
+          memoIds: range === 'selected' ? [...selectedIds] : undefined,
+          template,
+        },
+        ctrl.signal,
+      );
       setReport(next);
     } catch (err) {
-      setError(friendlyError((err as Error).message));
+      const msg = friendlyError((err as Error).message);
+      if (msg !== '已取消。') setError(msg);
     } finally {
       setBusy(false);
+      abortRef.current = null;
     }
   };
 
@@ -120,8 +159,24 @@ export function OrganizePage() {
 
       <div className="orgBar">
         <div className="orgBar__group">
+          <span className="orgBar__label">类型</span>
+          <div className="seg seg--wrap">
+            {ORGANIZE_KINDS.map((k) => (
+              <button
+                key={k}
+                className="seg__btn"
+                data-active={kind === k}
+                onClick={() => setKind(k)}
+              >
+                {KIND_META[k].label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="orgBar__group">
           <span className="orgBar__label">范围</span>
-          <div className="seg">
+          <div className="seg seg--wrap">
             <button
               className="seg__btn"
               data-active={scope === 'space'}
@@ -136,29 +191,107 @@ export function OrganizePage() {
             >
               全部（含群）
             </button>
-          </div>
-        </div>
-
-        <div className="orgBar__group">
-          <span className="orgBar__label">时间</span>
-          <div className="seg">
             {RANGES.map((r) => (
               <button
-                key={r.label}
+                key={r}
                 className="seg__btn"
-                data-active={days === r.days}
-                onClick={() => setDays(r.days)}
+                data-active={range === r}
+                onClick={() => setRange(r)}
               >
-                {r.label.replace('最近 ', '')}
+                {RANGE_LABEL[r]}
+                {r === 'selected' && selectedIds.size ? ` (${selectedIds.size})` : ''}
               </button>
             ))}
           </div>
         </div>
 
-        <button className="btn btn--primary orgBar__run" onClick={() => void run()} disabled={busy}>
-          {busy ? '整理中…' : report ? '重新整理' : '开始整理'}
+        <button
+          className="btn btn--ghost orgBar__tpl"
+          onClick={() => setShowTemplate((v) => !v)}
+          aria-expanded={showTemplate}
+        >
+          提示词模板
         </button>
+        {busy ? (
+          <button className="btn btn--ghost orgBar__run" onClick={() => abortRef.current?.abort()}>
+            取消整理
+          </button>
+        ) : (
+          <button className="btn btn--primary orgBar__run" onClick={() => void run()}>
+            {report ? '重新整理' : '开始整理'}
+          </button>
+        )}
       </div>
+
+      {showTemplate ? (
+        <div className="orgTpl">
+          <p className="orgTpl__hint">
+            模板支持 {'{records}'}（记录）{'{range}'}（范围）{'{count}'}（条数）占位符，
+            没写 {'{records}'} 会自动附在末尾。按「{KIND_META[kind].label}」保存在本机。
+          </p>
+          <textarea
+            className="orgTpl__input"
+            value={template}
+            rows={5}
+            maxLength={2000}
+            onChange={(e) => setTemplate(e.target.value)}
+            aria-label="提示词模板"
+          />
+          <div className="orgTpl__actions">
+            <button
+              className="btn btn--ghost"
+              onClick={() => {
+                saveTemplate(bucket, kind, '');
+                setTemplate(loadTemplate(bucket, kind));
+              }}
+            >
+              恢复默认
+            </button>
+            <button
+              className="btn btn--primary"
+              onClick={() => {
+                saveTemplate(bucket, kind, template);
+                setShowTemplate(false);
+                notify('模板已保存到本机');
+              }}
+            >
+              保存模板
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {range === 'selected' && auth ? (
+        <div className="orgPick">
+          <div className="orgPick__head">
+            勾选要整理的记录（最近 {Math.min(30, spaceMemos.length)} 条）
+            {selectedIds.size ? (
+              <button className="text-btn" onClick={() => setSelectedIds(new Set())}>
+                清空
+              </button>
+            ) : null}
+          </div>
+          {spaceMemos.slice(0, 30).map((m) => (
+            <label key={m.id} className="orgPick__row">
+              <input
+                type="checkbox"
+                checked={selectedIds.has(m.id)}
+                onChange={(e) =>
+                  setSelectedIds((prev) => {
+                    const next = new Set(prev);
+                    if (e.target.checked) next.add(m.id);
+                    else next.delete(m.id);
+                    return next;
+                  })
+                }
+              />
+              <span className="pick__date">{dayLabel(m.createdAt)}</span>
+              <span className="orgPick__text">{m.text.replace(/\s+/g, ' ').slice(0, 60)}</span>
+            </label>
+          ))}
+          {spaceMemos.length === 0 ? <p className="orgPick__empty">当前空间还没有文字记录</p> : null}
+        </div>
+      ) : null}
 
       <div className="orgBody">
         {!auth ? (
@@ -173,7 +306,51 @@ export function OrganizePage() {
           <>
         {error ? <div className="orgError">{error}</div> : null}
 
-        {busy ? <Skeleton /> : report ? <ReportView report={report} onOpen={openMemo} /> : <Intro count={localCount} />}
+        {busy ? (
+          <Skeleton />
+        ) : report ? (
+          <>
+            {report.document ? (
+              <DocumentView
+                key={report.id}
+                report={report}
+                onOpen={openMemo}
+                onSave={(text) => {
+                  addMemo({ text });
+                  notify('已存为新记录，原记录未改动');
+                }}
+                notify={notify}
+              />
+            ) : null}
+            <ReportView report={report} onOpen={openMemo} />
+          </>
+        ) : (
+          <Intro count={localCount} />
+        )}
+        <SuggestPanel
+          memos={spaceMemos.filter((m) => !m.folderId).slice(0, 5)}
+          hasFolders={liveFolders(folders).length > 0}
+          onApply={(memoId, suggestion, appendTags) => {
+            const memo = memos[memoId];
+            if (!memo) return;
+            const patch: { folderId?: string | null; text?: string } = {};
+            if (suggestion.folderId) patch.folderId = suggestion.folderId;
+            if (appendTags && suggestion.tags.length) {
+              const add = suggestion.tags
+                .filter((t) => !memo.text.includes(`#${t}`))
+                .map((t) => `#${t}`)
+                .join(' ');
+              if (add) patch.text = `${memo.text}\n${add}`;
+            }
+            updateMemo(memoId, patch);
+            notify(
+              suggestion.folderName
+                ? `已归入「${suggestion.folderName}」`
+                : '已按建议更新',
+            );
+          }}
+          notify={notify}
+        />
           </>
         )}
       </div>
@@ -417,5 +594,197 @@ function Stat({ n, label }: { n: number; label: string }) {
       <div className="stat__n">{n}</div>
       <div className="stat__l">{label}</div>
     </div>
+  );
+}
+
+/** 结构化文档：章节要点带来源引用（可点回原记录），全文可编辑后存新记录或复制 */
+function DocumentView({
+  report,
+  onOpen,
+  onSave,
+  notify,
+}: {
+  report: OrganizeReport;
+  onOpen: (memoId: string, label: string) => void;
+  onSave: (text: string) => void;
+  notify: (text: string, tone?: 'default' | 'error') => void;
+}) {
+  const doc = report.document!;
+  const [draft, setDraft] = useState(doc.markdown);
+  const usage = formatUsage(report.usage);
+  return (
+    <section className="orgDoc">
+      <div className="orgDoc__head">
+        <h2>{doc.title}</h2>
+        <span className="orgSection__hint">
+          {report.engine === 'llm' ? `模型整理${report.model ? ` · ${report.model}` : ''}` : '本地引擎整理'}
+          {usage ? ` · ${usage}` : ''}
+        </span>
+      </div>
+      {doc.sections.map((section) => (
+        <div key={section.heading} className="orgDoc__section">
+          <h3>{section.heading}</h3>
+          <ul>
+            {section.items.map((item, i) => (
+              <li key={i}>
+                <span>{item.text}</span>
+                {item.refs.map((ref) => (
+                  <button
+                    key={ref.memoId}
+                    className="orgDoc__ref"
+                    title={ref.text}
+                    onClick={() => void onOpen(ref.memoId, ref.text)}
+                  >
+                    {dayLabel(ref.createdAt)} 原文
+                  </button>
+                ))}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ))}
+      <label className="orgDoc__editLabel" htmlFor="org-doc-draft">
+        预览编辑（存为新记录，不覆盖原记录）
+      </label>
+      <textarea
+        id="org-doc-draft"
+        className="orgDoc__input"
+        value={draft}
+        rows={Math.min(16, Math.max(6, draft.split('\n').length + 1))}
+        onChange={(e) => setDraft(e.target.value)}
+      />
+      <div className="orgDoc__actions">
+        <button
+          className="btn btn--ghost"
+          onClick={() => {
+            void navigator.clipboard
+              ?.writeText(draft)
+              .then(() => notify('已复制'))
+              .catch(() => notify('复制失败，请手动选中文本', 'error'));
+          }}
+        >
+          复制全文
+        </button>
+        <button
+          className="btn btn--primary"
+          disabled={!draft.trim()}
+          onClick={() => onSave(draft.trim())}
+        >
+          存为新记录
+        </button>
+      </div>
+    </section>
+  );
+}
+
+/** 未归类记录的文件夹/标签建议：只建议，用户确认才生效 */
+function SuggestPanel({
+  memos,
+  hasFolders,
+  onApply,
+  notify,
+}: {
+  memos: Array<{ id: string; text: string; createdAt: number }>;
+  hasFolders: boolean;
+  onApply: (memoId: string, suggestion: FolderSuggestion, appendTags: boolean) => void;
+  notify: (text: string, tone?: 'default' | 'error') => void;
+}) {
+  const [suggestions, setSuggestions] = useState<Record<string, FolderSuggestion>>({});
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [appendTags, setAppendTags] = useState<Record<string, boolean>>({});
+  if (!memos.length) return null;
+  const ask = async (memo: { id: string; text: string }) => {
+    setBusyId(memo.id);
+    try {
+      const { suggestion } = await suggestFolder(memo.text);
+      setSuggestions((prev) => ({ ...prev, [memo.id]: suggestion }));
+    } catch (err) {
+      notify(friendlyError((err as Error).message), 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+  return (
+    <section className="orgSuggest">
+      <div className="orgSection__head">
+        <h2>归类建议</h2>
+        <span className="orgSection__hint">
+          {hasFolders ? '未归类的最近记录，确认后才移动' : '还没有文件夹，先建一个再归类'}
+        </span>
+      </div>
+      {memos.map((m) => {
+        const sug = suggestions[m.id];
+        return (
+          <div key={m.id} className="orgSuggest__row">
+            <span className="pick__date">{dayLabel(m.createdAt)}</span>
+            <span className="orgSuggest__text">{m.text.replace(/\s+/g, ' ').slice(0, 48)}</span>
+            {!sug ? (
+              <button className="btn btn--ghost" disabled={busyId === m.id} onClick={() => void ask(m)}>
+                {busyId === m.id ? '分析中…' : '给建议'}
+              </button>
+            ) : (
+              <span className="orgSuggest__result">
+                {sug.folderName ? (
+                  <>
+                    建议归入「{sug.folderName}」
+                    <span className="orgSuggest__why">
+                      {sug.reason} · {sug.source === 'llm' ? '模型' : '本地规则'}
+                    </span>
+                  </>
+                ) : (
+                  <span className="orgSuggest__why">{sug.reason}</span>
+                )}
+                {sug.tags.length ? (
+                  <span className="topic__kw">
+                    {sug.tags.map((t) => (
+                      <span key={t}>#{t}</span>
+                    ))}
+                  </span>
+                ) : null}
+                {sug.tags.length ? (
+                  <label className="orgSuggest__tags">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(appendTags[m.id])}
+                      onChange={(e) =>
+                        setAppendTags((prev) => ({ ...prev, [m.id]: e.target.checked }))
+                      }
+                    />
+                    标签写入正文
+                  </label>
+                ) : null}
+                {sug.folderId || appendTags[m.id] ? (
+                  <button
+                    className="btn btn--primary"
+                    onClick={() => {
+                      onApply(m.id, sug, Boolean(appendTags[m.id]));
+                      setSuggestions((prev) => {
+                        const next = { ...prev };
+                        delete next[m.id];
+                        return next;
+                      });
+                    }}
+                  >
+                    确认
+                  </button>
+                ) : null}
+                <button
+                  className="btn btn--ghost"
+                  onClick={() =>
+                    setSuggestions((prev) => {
+                      const next = { ...prev };
+                      delete next[m.id];
+                      return next;
+                    })
+                  }
+                >
+                  忽略
+                </button>
+              </span>
+            )}
+          </div>
+        );
+      })}
+    </section>
   );
 }
