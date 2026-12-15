@@ -69,7 +69,23 @@ export default function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const meta = e.metaKey || e.ctrlKey;
-      if (!meta) return;
+      if (!meta) {
+        // '/' 聚焦搜索；正在输入时不拦截
+        const t = e.target as HTMLElement | null;
+        const typing =
+          t instanceof HTMLInputElement ||
+          t instanceof HTMLTextAreaElement ||
+          t?.isContentEditable;
+        if (e.key === '/' && !typing) {
+          e.preventDefault();
+          navigate('/');
+          useApp.getState().setTab('space');
+          requestAnimationFrame(() => {
+            document.querySelector<HTMLInputElement>('.search input')?.focus();
+          });
+        }
+        return;
+      }
       const key = e.key.toLowerCase();
       if (key === '1') {
         e.preventDefault();
