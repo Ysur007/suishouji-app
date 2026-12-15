@@ -29,6 +29,7 @@ export function ExportBody({ onClose }: { onClose: () => void }) {
   const [scopeKey, setScopeKey] = useState<ScopeKey>('all');
   const [source, setSource] = useState<'local' | 'server'>('local');
   const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState('');
 
   const spaces = useMemo(() => {
     // store 里的 groups 已经是未删除的，直接按创建时间排
@@ -70,10 +71,14 @@ export function ExportBody({ onClose }: { onClose: () => void }) {
     setBusy(true);
     try {
       if (source === 'server') await exportServerBackup(notify, scope);
-      else await exportLocalBackup(memos, folders, notify, scope);
+      else
+        await exportLocalBackup(memos, folders, notify, scope, (done, total) =>
+          setProgress(total ? `正在打包图片 ${done}/${total}…` : ''),
+        );
       onClose();
     } finally {
       setBusy(false);
+      setProgress('');
     }
   };
 
@@ -102,7 +107,8 @@ export function ExportBody({ onClose }: { onClose: () => void }) {
     <>
       <div className="sheet__title">导出备份</div>
       <div className="sheet__desc">
-        导出成一个 JSON 文件。选范围只影响记录，文件夹总是整份带上。
+        导出成一个 JSON 文件，带完整性校验和。选范围只影响记录，文件夹总是整份带上。
+        备份是明文（含全部记录与图片），请像保管密码一样存放，不要发到公开渠道。
       </div>
 
       <div className="sheet__body">
@@ -156,7 +162,7 @@ export function ExportBody({ onClose }: { onClose: () => void }) {
           取消
         </button>
         <button className="btn btn--primary" disabled={busy} onClick={() => void run()}>
-          {busy ? '导出中…' : '导出'}
+          {busy ? progress || '导出中…' : '导出'}
         </button>
       </div>
     </>

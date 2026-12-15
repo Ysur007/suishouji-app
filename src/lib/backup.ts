@@ -12,6 +12,7 @@ import { imageBytes } from './blob';
 import { apiUrl } from './endpoint';
 import { downloadJson } from './format';
 import { isImageRef, type Folder, type Memo } from './types';
+import { buildManifest } from './backup-format';
 
 type Notify = (text: string, tone?: 'default' | 'error') => void;
 
@@ -42,6 +43,7 @@ export async function exportLocalBackup(
   folders: Record<string, Folder>,
   notify: Notify,
   scope?: ExportScope,
+  onProgress?: (done: number, total: number) => void,
 ) {
   const since = scope?.days ? Date.now() - scope.days * 86400_000 : 0;
   const memoList = Object.values(memos).filter((m) => {
@@ -61,25 +63,38 @@ export async function exportLocalBackup(
   // 记录里是图片引用，备份必须自包含：把图片字节放进 blobs 段（base64），
   // 导入时先存回本机缓存。旧内嵌 base64 仍在记录里，不重复进 blobs。
   const blobs: Record<string, { mime: string; size: number; data: string }> = {};
-  let missing = 0;
+  const missingBlobs: string[] = [];
+  const refs = new Set<string>();
+  for (const memo of memoList) {
+    for (const image of memo.images ?? []) if (isImageRef(image)) refs.add(image.blob);
+  }
+  let done = 0;
   for (const memo of memoList) {
     for (const image of memo.images ?? []) {
-      if (!isImageRef(image) || blobs[image.blob]) continue;
+      if (!isImageRef(image) || blobs[image.blob] || missingBlobs.includes(image.blob)) continue;
       const bytes = await imageBytes(image);
+      done += 1;
+      onProgress?.(done, refs.size);
+      if (done % 20 === 0) await new Promise((r) => setTimeout(r, 0));
       if (!bytes) {
-        missing += 1;
+        missingBlobs.push(image.blob);
         continue;
       }
       blobs[image.blob] = { mime: bytes.mime, size: image.size, data: bytes.data };
     }
   }
+  const missing = missingBlobs.length;
+  const exportedAt = new Date().toISOString();
+  const manifest = await buildManifest({ records, blobs, groups: [] }, exportedAt, missingBlobs);
 
   downloadJson(`suishouji${scopeSuffix(scope) ? `-${scopeSuffix(scope)}` : ''}-${stamp()}.json`, {
-    version: 1,
-    exportedAt: new Date().toISOString(),
+    version: 2,
+    exportedAt,
     scope: scope ?? null,
     records,
     blobs,
+    ...(missingBlobs.length ? { missingBlobs } : {}),
+    manifest,
   });
   notify(
     records.length
@@ -109,7 +124,12 @@ export async function exportServerBackup(notify: Notify, scope?: ExportScope) {
     }
     const data = (await res.json()) as { records?: unknown[] };
     downloadJson(`suishouji-server${scopeSuffix(scope) ? `-${scopeSuffix(scope)}` : ''}-${stamp()}.json`, data);
-    notify(`已导出服务端数据（${data.records?.length ?? 0} 条）`);
+    const missing = (data as { missingBlobs?: string[] }).missingBlobs?.length ?? 0;
+    notify(
+      `已导出服务端数据（${data.records?.length ?? 0} 条）` +
+        (missing ? `，但有 ${missing} 张图片服务端缺失，未包含在备份里` : ''),
+      missing ? 'error' : 'default',
+    );
   } catch (err) {
     notify((err as Error).message, 'error');
   }

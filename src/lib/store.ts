@@ -5,6 +5,7 @@ import { dataUrlToRef, importBlobs } from './blob';
 import { emitAuthChange, emitOp } from './bus';
 import { debounce, idbDel, idbDelPrefix, idbGet, idbSet } from './idb';
 import { configureClock, nextHLC, observeHLC } from './hlc';
+import { planImport } from './backup-format';
 import type { Folder, GlyphKey, Group, Memo, MemoImage, Op, Peer, SyncState, Tab, Toast, ToneKey } from './types';
 
 const uid = () =>
@@ -158,7 +159,8 @@ interface AppState {
   importData: (
     records: Array<Record<string, unknown>>,
     blobs?: Record<string, { mime: string; data: string }>,
-  ) => Promise<number>;
+    onProgress?: (done: number, total: number) => void,
+  ) => Promise<{ added: number; updated: number; skipped: number }>;
   notify: (text: string, tone?: 'default' | 'error') => void;
   dismissToast: () => void;
 }
@@ -726,18 +728,25 @@ export const useApp = create<AppState>((set, get) => ({
     set((s) => ({ sync: { ...s.sync, peers } }));
   },
 
-  /** 从备份文件恢复：重新盖上新的 HLC 再广播，等同于「以备份为准重放一次」 */
-  async importData(records, blobs) {
-    // 先把备份里的图片字节存回本机缓存，引用才有落点；同步发 Op 前会再上传服务端
+  /**
+   * 从备份文件恢复。调用前已由 validateBackup 全量校验（校验和/结构/图片 hash），
+   * 这里按冲突策略合并：同 id 且备份 HLC 不新于本机跳过（重复导入幂等），
+   * 备份更新则以备份为准盖新 HLC 广播。先在副本上构建、全部成功才落状态并发 Op，
+   * 中途失败不产生半条记录。分片让出主线程，大备份不卡死界面。
+   */
+  async importData(records, blobs, onProgress) {
     await importBlobs(blobs);
+    const existing = new Map<string, string>();
+    for (const m of Object.values(get().memos)) existing.set(m.id, m.hlc);
+    for (const f of Object.values(get().folders)) existing.set(f.id, f.hlc);
+    const plan = planImport(records, existing);
     const memos = { ...get().memos };
     const folders = { ...get().folders };
-    let count = 0;
+    const ops: Op[] = [];
 
-    for (const raw of records) {
-      if (!raw || typeof raw !== 'object') continue;
-      const id = String(raw.id ?? '');
-      if (!id) continue;
+    for (let i = 0; i < plan.accepted.length; i += 1) {
+      const raw = plan.accepted[i];
+      const id = String(raw.id);
       const entity = raw.entity === 'folder' ? 'folder' : 'memo';
       const hlc = nextHLC();
       const now = Date.now();
@@ -750,10 +759,10 @@ export const useApp = create<AppState>((set, get) => ({
           createdAt: Number(raw.createdAt ?? now),
           updatedAt: now,
           hlc,
-          deleted: false,
+          deleted: Boolean(raw.deleted),
         };
         folders[id] = folder;
-        emitOp(makeOp('folder', id, 'put', hlc, get().viewBucket, folder));
+        ops.push(makeOp('folder', id, folder.deleted ? 'del' : 'put', hlc, get().viewBucket, folder));
       } else {
         const memo: Memo = {
           id,
@@ -765,20 +774,24 @@ export const useApp = create<AppState>((set, get) => ({
           createdAt: Number(raw.createdAt ?? now),
           updatedAt: now,
           hlc,
-          deleted: false,
+          deleted: Boolean(raw.deleted),
           spaceId: get().viewBucket,
           ownerId: get().user?.id,
           ownerName: get().user?.username,
         };
         memos[id] = memo;
-        emitOp(makeOp('memo', id, 'put', hlc, memo.spaceId as string, memo));
+        ops.push(makeOp('memo', id, memo.deleted ? 'del' : 'put', hlc, memo.spaceId as string, memo));
       }
-      count += 1;
+      if (i % 200 === 199) {
+        onProgress?.(i + 1, plan.accepted.length);
+        await new Promise((r) => setTimeout(r, 0));
+      }
     }
-
+    onProgress?.(plan.accepted.length, plan.accepted.length);
     set({ memos, folders });
     persist();
-    return count;
+    for (const op of ops) emitOp(op);
+    return { added: plan.added, updated: plan.updated, skipped: plan.skipped };
   },
 
   notify(text, tone = 'default') {

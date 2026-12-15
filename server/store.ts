@@ -48,6 +48,17 @@ const HLC_FUTURE_TOLERANCE_MS = 5 * 60_000;
 const ENTITY_KINDS = new Set(['memo', 'folder']);
 const HLC_RE = /^(\d{16})-(\d{4})-(.{1,64})$/;
 
+
+/** 规范化 JSON（键递归排序），与客户端 src/lib/backup-format.ts 保持一致，备份校验和靠它对齐 */
+function canonicalStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
+  if (Array.isArray(value)) return `[${value.map(canonicalStringify).join(',')}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalStringify(v)}`).join(',')}}`;
+}
+
 export interface RejectedOp {
   id: string;
   error: string;
@@ -1041,15 +1052,37 @@ export class Store {
       }
     }
 
+    const exportedAt = new Date().toISOString();
+    let imageCount = 0;
+    for (const r of records) if (Array.isArray(r.images)) imageCount += r.images.length;
+    // 完整性清单：导入端先验校验和与计数再写入，文件损坏/被改动整份拒绝
+    const manifest = {
+      format: 'suishouji-backup',
+      formatVersion: 1,
+      exportedAt,
+      counts: {
+        records: records.length,
+        memos: records.filter((r) => r.entity !== 'folder').length,
+        folders: records.filter((r) => r.entity === 'folder').length,
+        images: imageCount,
+        blobs: Object.keys(blobs).length,
+      },
+      missingBlobs,
+      checksum: crypto
+        .createHash('sha256')
+        .update(canonicalStringify({ records, blobs, groups }))
+        .digest('hex'),
+    };
     return {
       version: 3,
-      exportedAt: new Date().toISOString(),
+      exportedAt,
       account: username,
       scope: { spaceId: spaceId ?? 'all', days: days || null },
       groups,
       records,
       blobs,
       ...(missingBlobs.length ? { missingBlobs } : {}),
+      manifest,
     };
   }
 

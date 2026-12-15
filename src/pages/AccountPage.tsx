@@ -23,6 +23,7 @@ import { useThemePref, type ThemePref } from '../lib/theme';
 import { IconChevron, IconPlus, IconUser, IconUsers } from '../components/Icons';
 import { SyncBadge } from '../components/SyncBadge';
 import { ConfirmBar } from '../components/ConfirmBar';
+import { validateBackup, type BackupFile, type ImportPreview } from '../lib/backup-format';
 
 export function AccountPage() {
   const auth = useApp((s) => s.auth);
@@ -52,6 +53,8 @@ export function AccountPage() {
   }, [refreshAi]);
 
   const [confirmOut, setConfirmOut] = useState(false);
+  const [importPreview, setImportPreview] = useState<{ backup: BackupFile; preview: ImportPreview } | null>(null);
+  const [importBusy, setImportBusy] = useState('');
   const [confirmClear, setConfirmClear] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [endpoint, setEndpoint] = useState(() => apiBase() || defaultApiBase());
@@ -81,19 +84,48 @@ export function AccountPage() {
 
   /* ---------------- 数据动作（沿用原实现，只换了位置） ---------------- */
 
+  // 导入先全量校验（校验和/结构/图片 hash）再预览确认，校验不过不动现有数据
   const importFile = async (file: File) => {
     try {
-      const parsed = JSON.parse(await file.text()) as {
-        records?: Array<Record<string, unknown>>;
-        blobs?: Record<string, { mime: string; data: string }>;
-      };
-      if (!parsed.records?.length) {
+      setImportBusy('正在校验备份文件…');
+      const parsed: unknown = JSON.parse(await file.text());
+      const existing = new Map<string, string>();
+      for (const m of Object.values(useApp.getState().memos)) existing.set(m.id, m.hlc);
+      for (const f of Object.values(useApp.getState().folders)) existing.set(f.id, f.hlc);
+      const result = await validateBackup(parsed, existing, (done, total) =>
+        setImportBusy(`正在校验图片 ${done}/${total}…`),
+      );
+      if (!result.ok) {
+        notify(result.error, 'error');
+        return;
+      }
+      if (!result.preview.total) {
         notify('这个文件里没有可导入的记录', 'error');
         return;
       }
-      notify(`已导入 ${await importData(parsed.records, parsed.blobs)} 条记录`);
+      setImportPreview({ backup: result.backup, preview: result.preview });
     } catch {
-      notify('文件解析失败', 'error');
+      notify('文件解析失败，不是有效的备份 JSON', 'error');
+    } finally {
+      setImportBusy('');
+    }
+  };
+
+  const confirmImport = async () => {
+    if (!importPreview) return;
+    const { backup } = importPreview;
+    setImportPreview(null);
+    try {
+      const stats = await importData(backup.records, backup.blobs, (done, total) =>
+        setImportBusy(`正在导入 ${done}/${total}…`),
+      );
+      notify(
+        `导入完成：新增 ${stats.added} 条，更新 ${stats.updated} 条，跳过重复/较旧 ${stats.skipped} 条`,
+      );
+    } catch {
+      notify('导入失败，现有数据未受影响', 'error');
+    } finally {
+      setImportBusy('');
     }
   };
 
@@ -336,10 +368,27 @@ export function AccountPage() {
               />
               <Row
                 label="从备份导入"
-                sub="JSON 备份文件，重复记录按 HLC 合并"
+                sub={importBusy || '先校验完整性并预览，重复记录按 HLC 合并'}
                 right="选择文件"
                 onClick={() => fileRef.current?.click()}
               />
+              {importPreview ? (
+                <ConfirmBar
+                  text={
+                    `备份${importPreview.preview.exportedAt ? `（导出于 ${importPreview.preview.exportedAt.slice(0, 10)}）` : ''}共 ` +
+                    `${importPreview.preview.total} 条记录、${importPreview.preview.images} 张图片：` +
+                    `将新增 ${importPreview.preview.added} 条、更新 ${importPreview.preview.updated} 条、` +
+                    `跳过重复/较旧 ${importPreview.preview.skipped} 条，导入到当前空间。` +
+                    (importPreview.preview.missingBlobs.length
+                      ? `有 ${importPreview.preview.missingBlobs.length} 张图片不在备份里，导入后显示为占位。`
+                      : '') +
+                    (importPreview.preview.legacy ? '这是旧格式备份（无校验和），已做结构与图片校验。' : '校验和已通过。')
+                  }
+                  confirmLabel="确认导入"
+                  onConfirm={() => void confirmImport()}
+                  onCancel={() => setImportPreview(null)}
+                />
+              ) : null}
               <Row
                 label="清除本机缓存"
                 sub={
