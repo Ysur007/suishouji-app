@@ -225,6 +225,15 @@ export function IconImage(p: P) {
   );
 }
 
+export function IconMic(p: P) {
+  return (
+    <svg {...svgProps(p)}>
+      <rect x="9" y="3.4" width="6" height="11" rx="3" />
+      <path d="M5.6 11.4a6.4 6.4 0 0 0 12.8 0M12 17.8v2.8M8.8 20.6h6.4" />
+    </svg>
+  );
+}
+
 export function IconChat(p: P) {
   return (
     <svg {...svgProps(p)}>

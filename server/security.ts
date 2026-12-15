@@ -12,6 +12,9 @@ import type { ServerResponse } from 'node:http';
  *   因此不受这份 CSP 约束；Web 端若手动把接口地址改到跨源，会被 connect-src 拦下
  *   （该入口本就是为壳准备的）。
  * - AI 接口是服务端出站请求，不受浏览器 CSP 影响。
+ * - 语音输入走浏览器 Web Speech API（厂商语音服务），不经本服务，
+ *   CSP 无需放行；但 Permissions-Policy 必须给 microphone=(self)，
+ *   写 () 会在浏览器层直接禁掉本站麦克风。摄像头/定位仍全禁。
  */
 export const CONTENT_SECURITY_POLICY = [
   "default-src 'self'",
@@ -35,7 +38,7 @@ export const SECURITY_HEADERS: Record<string, string> = {
   'x-frame-options': 'DENY',
   'referrer-policy': 'same-origin',
   'cross-origin-opener-policy': 'same-origin',
-  'permissions-policy': 'camera=(), microphone=(), geolocation=()',
+  'permissions-policy': 'camera=(), microphone=(self), geolocation=()',
 };
 
 /** 给任意响应打上安全头；在路由分发前调用，静态/API/SSE/导出全覆盖 */
