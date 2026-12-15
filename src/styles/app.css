@@ -741,6 +741,107 @@
   color: var(--ink-3);
 }
 
+/* 语音输入：录音中麦克风翻成黑底（深色下自动翻面），外圈呼吸脉冲 */
+.circle-btn--mic[data-listening='true'] {
+  background: var(--ink);
+  color: var(--on-ink);
+}
+
+.circle-btn--mic[data-listening='true']::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  border: 1.5px solid var(--ink);
+  animation: voice-pulse 1.6s var(--ease-out) infinite;
+  pointer-events: none;
+}
+
+@keyframes voice-pulse {
+  0% {
+    transform: scale(1);
+    opacity: 0.55;
+  }
+  100% {
+    transform: scale(1.55);
+    opacity: 0;
+  }
+}
+
+.voice-bar {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-bottom: 6px;
+  padding: 7px 8px 7px 13px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  background: rgba(var(--surface-rgb), 0.97);
+  box-shadow: var(--shadow-sm);
+}
+
+.voice-bar__dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ink);
+  animation: voice-blink 1.2s ease-in-out infinite;
+}
+
+@keyframes voice-blink {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(0.78);
+  }
+}
+
+.voice-bar__text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  color: var(--ink-3);
+}
+
+.voice-bar__btn {
+  flex: none;
+  min-height: 30px;
+  padding: 0 13px;
+  border-radius: var(--r-pill);
+  font-size: 12.5px;
+  color: var(--ink-2);
+  background: rgba(var(--ink-rgb), 0.05);
+  transition: background 0.16s ease;
+}
+
+.voice-bar__btn:hover {
+  background: rgba(var(--ink-rgb), 0.09);
+}
+
+.voice-bar__btn--done {
+  background: var(--ink);
+  color: var(--on-ink);
+}
+
+.voice-bar__btn--done:hover {
+  background: var(--ink-2);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .circle-btn--mic[data-listening='true']::before,
+  .voice-bar__dot {
+    animation: none;
+  }
+}
+
 .attachments {
   display: flex;
   gap: 6px;
@@ -6040,7 +6141,8 @@ textarea.field__input {
   .chip,
   .auth-tab,
   .themeSeg__btn,
-  .seg__btn {
+  .seg__btn,
+  .voice-bar__btn {
     min-height: 44px;
   }
 }
