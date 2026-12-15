@@ -7,7 +7,7 @@
  */
 
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { motion } from 'framer-motion';
+import { motion } from 'motion/react';
 import { chatStream, type ChatRef, type ChatTurn } from '../lib/ai';
 import { EngineTag } from '../components/EngineTag';
 import { useAi } from '../lib/aiui';

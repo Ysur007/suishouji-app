@@ -1,4 +1,4 @@
-import { AnimatePresence, motion } from 'framer-motion';
+import { AnimatePresence, motion } from 'motion/react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { prepareImageRef } from '../lib/blob';
 import { filesToImages, type PreparedImage } from '../lib/image';

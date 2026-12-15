@@ -1,4 +1,4 @@
-import { AnimatePresence } from 'framer-motion';
+import { AnimatePresence } from 'motion/react';
 import { useUI } from '../lib/ui';
 import { Lightbox, SheetFrame } from './Sheet';
 import { MemoEditorBody } from './MemoEditor';

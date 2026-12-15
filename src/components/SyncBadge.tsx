@@ -1,4 +1,4 @@
-import { motion } from 'framer-motion';
+import { motion } from 'motion/react';
 import { useApp } from '../lib/store';
 
 const PEER_COLORS = ['#0A0A0A', '#333333', '#555555', '#777777'];

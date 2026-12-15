@@ -1,4 +1,4 @@
-import { motion } from 'framer-motion';
+import { motion } from 'motion/react';
 import { memo as reactMemo, useCallback, type MouseEvent } from 'react';
 import type { Memo } from '../lib/types';
 import { formatTime } from '../lib/format';
