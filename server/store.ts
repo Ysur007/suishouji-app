@@ -739,6 +739,92 @@ export class Store {
     return { data, mime: row.mime, size: data.length };
   }
 
+  /** 所有仍被引用的 blob hash：现存记录（含已删除标记但仍带图的）+ Op 日志里的图片与缩略图 */
+  private referencedBlobHashes(): Set<string> {
+    const refs = new Set<string>();
+    const collect = (images: unknown) => {
+      if (!Array.isArray(images)) return;
+      for (const img of images) {
+        if (!isPlainObject(img)) continue;
+        if (isBlobHash(img.blob)) refs.add(img.blob);
+        const thumb = (img as unknown as ImageRef).thumb;
+        if (thumb && isBlobHash(thumb.blob)) refs.add(thumb.blob);
+      }
+    };
+    for (const record of Object.values(this.db.records)) collect(record.images);
+    for (const op of this.db.ops) if (op.data) collect(op.data.images);
+    return refs;
+  }
+
+  /**
+   * blob 回收：扫描引用，未被任何记录/Op 日志引用的 blob 先打上
+   * unreferencedSince 时间戳，超过宽限期（默认 7 天）才删文件与元数据。
+   * 删除记录后图片仍在 Op 日志里被引用，日志修剪后还要再等一个宽限期，
+   * 所以误删/恢复窗口内绝不会把图清掉。重新被引用会清除时间戳。
+   * ownerId 限定时只回收该用户拥有的 blob（手动触发接口用），自动 GC 不限。
+   */
+  gcBlobs(opts?: { now?: number; graceMs?: number; ownerId?: string }): {
+    scanned: number;
+    referenced: number;
+    marked: number;
+    deleted: number;
+    freedBytes: number;
+  } {
+    const now = opts?.now ?? Date.now();
+    const graceMs = opts?.graceMs ?? 7 * 86400_000;
+    const refs = this.referencedBlobHashes();
+    let marked = 0;
+    let deleted = 0;
+    let freedBytes = 0;
+    for (const [hash, row] of Object.entries(this.db.blobs)) {
+      if (refs.has(hash)) {
+        if (row.unreferencedSince !== undefined) {
+          delete row.unreferencedSince;
+          this.dirty = true;
+        }
+        continue;
+      }
+      if (opts?.ownerId && !row.owners.includes(opts.ownerId)) continue;
+      if (row.unreferencedSince === undefined) {
+        row.unreferencedSince = now;
+        marked += 1;
+        this.dirty = true;
+        continue;
+      }
+      if (now - row.unreferencedSince < graceMs) continue;
+      this.blobs.delete(hash);
+      for (const owner of row.owners) {
+        this.userBlobBytes.set(
+          owner,
+          Math.max(0, (this.userBlobBytes.get(owner) ?? 0) - row.size),
+        );
+      }
+      freedBytes += row.size;
+      deleted += 1;
+      delete this.db.blobs[hash];
+      this.dirty = true;
+    }
+    // 磁盘上有、元数据里没有的孤儿文件（崩溃窗口/手动拷入）：同样走宽限期，
+    // 用文件修改时间当 unreferencedSince 的近似，太新的不动
+    if (!opts?.ownerId) {
+      for (const hash of this.blobs.listHashes()) {
+        if (this.db.blobs[hash] || refs.has(hash)) continue;
+        const mtime = this.blobs.mtimeOf(hash);
+        if (mtime === null || now - mtime < graceMs) continue;
+        freedBytes += this.blobs.sizeOf(hash) ?? 0;
+        if (this.blobs.delete(hash)) deleted += 1;
+      }
+    }
+    if (this.dirty) this.scheduleSave();
+    return {
+      scanned: Object.keys(this.db.blobs).length + deleted,
+      referenced: refs.size,
+      marked,
+      deleted,
+      freedBytes,
+    };
+  }
+
   /* ----------------------------- 数据 ----------------------------- */
 
   applyMany(ops: Op[], userId: string): StoredOp[] {
@@ -839,6 +925,23 @@ export class Store {
                 if (!Number.isFinite(v) || v <= 0 || v > 20000) return { error: '图片尺寸不合法' };
               }
             }
+            if (img.thumb !== undefined) {
+              const thumb = img.thumb as Record<string, unknown>;
+              if (!isPlainObject(thumb) || !isBlobHash(thumb.blob)) {
+                return { error: '缩略图引用 hash 不合法' };
+              }
+              if (!['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(String(thumb.mime))) {
+                return { error: '缩略图类型不支持' };
+              }
+              const tSize = Number(thumb.size);
+              if (!Number.isFinite(tSize) || tSize <= 0 || tSize > MAX_BLOB_BYTES) {
+                return { error: '缩略图大小不合法' };
+              }
+              for (const dim of ['width', 'height'] as const) {
+                const v = Number(thumb[dim]);
+                if (!Number.isFinite(v) || v <= 0 || v > 2000) return { error: '缩略图尺寸不合法' };
+              }
+            }
           } else {
             return { error: '图片数据不合法' };
           }
@@ -878,11 +981,13 @@ export class Store {
   ): { op: Op } | { error: string } {
     if (op.kind !== 'put' || !op.data || !Array.isArray(op.data.images)) return { op };
     const spaceId = op.spaceId || `u:${userId}`;
-    const existingHashes = new Set(
-      (Array.isArray(existing?.images) ? existing.images : [])
-        .filter((img): img is ImageRef => isPlainObject(img) && isBlobHash(img.blob))
-        .map((img) => img.blob),
-    );
+    const existingHashes = new Set<string>();
+    for (const img of Array.isArray(existing?.images) ? existing.images : []) {
+      if (!isPlainObject(img)) continue;
+      if (isBlobHash(img.blob)) existingHashes.add(img.blob);
+      const t = (img as unknown as ImageRef).thumb;
+      if (t && isBlobHash(t.blob)) existingHashes.add(t.blob);
+    }
     const images: ImageRef[] = [];
     for (const img of op.data.images as unknown[]) {
       if (typeof img === 'string') {
@@ -907,6 +1012,29 @@ export class Store {
         row.spaces.push(spaceId);
         this.dirty = true;
       }
+      // 缩略图同原图一样把关：必须已上传且引用者有权读，通过后给目标空间授权；
+      // 缩略图缺失/无权不拖垮整条记录，丢弃缩略图回退原图即可
+      let thumb: ImageRef['thumb'];
+      if (ref.thumb && isBlobHash(ref.thumb.blob)) {
+        const tRow = this.db.blobs[ref.thumb.blob];
+        if (
+          tRow &&
+          this.blobs.exists(ref.thumb.blob) &&
+          (this.canReadBlob(userId, ref.thumb.blob) || existingHashes.has(ref.thumb.blob))
+        ) {
+          if (!tRow.spaces.includes(spaceId)) {
+            tRow.spaces.push(spaceId);
+            this.dirty = true;
+          }
+          thumb = {
+            blob: ref.thumb.blob,
+            mime: tRow.mime,
+            size: tRow.size,
+            width: Number(ref.thumb.width),
+            height: Number(ref.thumb.height),
+          };
+        }
+      }
       // 以服务端元数据为准回写 mime/size，客户端报的尺寸只留宽高
       images.push({
         blob: ref.blob,
@@ -914,6 +1042,7 @@ export class Store {
         size: row.size,
         ...(ref.width ? { width: Number(ref.width) } : {}),
         ...(ref.height ? { height: Number(ref.height) } : {}),
+        ...(thumb ? { thumb } : {}),
       });
     }
     return { op: { ...op, data: { ...op.data, images } } };
@@ -1041,14 +1170,20 @@ export class Store {
     for (const record of records) {
       if (!Array.isArray(record.images)) continue;
       for (const img of record.images as unknown[]) {
-        if (!isPlainObject(img) || !isBlobHash(img.blob) || blobs[img.blob]) continue;
-        const data = this.blobs.read(img.blob);
-        const row = this.db.blobs[img.blob];
+        if (!isPlainObject(img) || !isBlobHash(img.blob)) continue;
+        const hashes = [img.blob];
+        const t = (img as unknown as ImageRef).thumb;
+        if (t && isBlobHash(t.blob)) hashes.push(t.blob);
+        for (const hash of hashes) {
+        if (blobs[hash]) continue;
+        const data = this.blobs.read(hash);
+        const row = this.db.blobs[hash];
         if (!data || !row) {
-          if (!missingBlobs.includes(img.blob)) missingBlobs.push(img.blob);
+          if (!missingBlobs.includes(hash)) missingBlobs.push(hash);
           continue;
         }
-        blobs[img.blob] = { mime: row.mime, size: data.length, data: data.toString('base64') };
+        blobs[hash] = { mime: row.mime, size: data.length, data: data.toString('base64') };
+        }
       }
     }
 

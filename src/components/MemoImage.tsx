@@ -1,6 +1,6 @@
 import { memo, useEffect, useState, type CSSProperties, type MouseEvent } from 'react';
 import { resolveImageSrc } from '../lib/blob';
-import { isImageRef, type MemoImage as MemoImageValue } from '../lib/types';
+import { isImageRef, type ImageVariant, type MemoImage as MemoImageValue } from '../lib/types';
 
 /**
  * 记录图片的统一渲染：旧 base64 直接显示；引用走
@@ -12,15 +12,18 @@ export const MemoImage = memo(function MemoImage({
   className,
   style,
   onClick,
+  variant = 'thumb',
 }: {
   image: MemoImageValue;
   className?: string;
   style?: CSSProperties;
   onClick?: (src: string, event: MouseEvent) => void;
+  /** 列表/卡片默认缩略图；点开大图时 onClick 收到的是原图 src */
+  variant?: ImageVariant;
 }) {
   const [src, setSrc] = useState<string | null>(typeof image === 'string' ? image : null);
   const [failed, setFailed] = useState(false);
-  const hash = isImageRef(image) ? image.blob : null;
+  const hash = isImageRef(image) ? (variant === 'thumb' ? (image.thumb?.blob ?? image.blob) : image.blob) : null;
   const ratio =
     isImageRef(image) && image.width && image.height
       ? `${image.width} / ${image.height}`
@@ -33,7 +36,7 @@ export const MemoImage = memo(function MemoImage({
       setSrc(image);
       return;
     }
-    void resolveImageSrc(image).then((resolved) => {
+    void resolveImageSrc(image, variant).then((resolved) => {
       if (!alive) return;
       if (resolved) setSrc(resolved);
       else setFailed(true);
@@ -43,7 +46,7 @@ export const MemoImage = memo(function MemoImage({
     };
     // image 对象身份会随记录更新变化，按 hash 判重即可
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hash, typeof image === 'string' ? image : null]);
+  }, [hash, variant, typeof image === 'string' ? image : null]);
 
   if (!src) {
     return (
@@ -77,7 +80,18 @@ export const MemoImage = memo(function MemoImage({
       decoding="async"
       width={isImageRef(image) ? image.width : undefined}
       height={isImageRef(image) ? image.height : undefined}
-      onClick={onClick ? (event) => onClick(src, event) : undefined}
+      onClick={
+        onClick
+          ? (event) => {
+              // 列表里显示的是缩略图，点开必须给原图；原图解析失败才退回当前 src
+              if (variant === 'thumb' && isImageRef(image) && image.thumb) {
+                void resolveImageSrc(image, 'full').then((full) => onClick(full ?? src, event));
+              } else {
+                onClick(src, event);
+              }
+            }
+          : undefined
+      }
     />
   );
 });

@@ -10,7 +10,14 @@
 import { readAuth } from './auth';
 import { apiUrl } from './endpoint';
 import { idbGet, idbSet } from './idb';
-import { isImageRef, type ImageRef, type MemoImage } from './types';
+import { thumbnailForBlob, type PreparedThumb } from './image';
+import {
+  imageHashFor,
+  isImageRef,
+  type ImageRef,
+  type ImageVariant,
+  type MemoImage,
+} from './types';
 
 const cacheKey = (hash: string) => `blob:${hash}`;
 
@@ -35,18 +42,34 @@ export async function cachedBlob(hash: string): Promise<Blob | null> {
   return value instanceof Blob ? value : null;
 }
 
-/** 把一份图片字节登记为引用并存进本机缓存（游客/离线也能看图） */
+/** 把一份图片字节登记为引用并存进本机缓存（游客/离线也能看图）；缩略图一并登记 */
 export async function prepareImageRef(
   blob: Blob,
   dims?: { width: number; height: number },
+  thumb?: PreparedThumb,
 ): Promise<ImageRef> {
   const hash = await sha256Hex(blob);
   await cacheBlob(hash, blob);
+  let thumbRef: ImageRef['thumb'];
+  if (thumb) {
+    const thumbHash = await sha256Hex(thumb.blob);
+    if (thumbHash !== hash) {
+      await cacheBlob(thumbHash, thumb.blob);
+      thumbRef = {
+        blob: thumbHash,
+        mime: thumb.blob.type || 'image/jpeg',
+        size: thumb.blob.size,
+        width: thumb.width,
+        height: thumb.height,
+      };
+    }
+  }
   return {
     blob: hash,
     mime: blob.type || 'image/jpeg',
     size: blob.size,
     ...(dims ? { width: dims.width, height: dims.height } : {}),
+    ...(thumbRef ? { thumb: thumbRef } : {}),
   };
 }
 
@@ -58,7 +81,9 @@ export async function dataUrlToRef(dataUrl: string): Promise<ImageRef | null> {
     const binary = atob(match[2].replace(/\s/g, ''));
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-    return await prepareImageRef(new Blob([bytes], { type: match[1] }));
+    const blob = new Blob([bytes], { type: match[1] });
+    // 旧图本机迁移时顺手补缩略图，之后列表就不用加载原图了
+    return await prepareImageRef(blob, undefined, await thumbnailForBlob(blob));
   } catch {
     return null;
   }
@@ -112,16 +137,24 @@ export async function fetchBlob(hash: string): Promise<Blob | null> {
  * 旧 base64 原样返回；引用先查内存 objectURL → IDB 缓存 → 服务端取图。
  * 解析不了（离线且没缓存）返回 null，界面显示占位。
  */
-export function resolveImageSrc(image: MemoImage): Promise<string | null> {
+export function resolveImageSrc(
+  image: MemoImage,
+  variant: ImageVariant = 'thumb',
+): Promise<string | null> {
   if (typeof image === 'string') return Promise.resolve(image);
   if (!isImageRef(image)) return Promise.resolve(null);
-  const hash = image.blob;
+  const hash = imageHashFor(image, variant);
+  if (!hash) return Promise.resolve(null);
   const ready = objectUrls.get(hash);
   if (ready) return Promise.resolve(ready);
   const pending = inflight.get(hash);
   if (pending) return pending;
   const task = (async () => {
-    const blob = (await cachedBlob(hash)) ?? (await fetchBlob(hash));
+    let blob = (await cachedBlob(hash)) ?? (await fetchBlob(hash));
+    // 缩略图拿不到（旧备份导入/服务端缺文件）时回退原图，不显示占位
+    if (!blob && hash !== image.blob) {
+      blob = (await cachedBlob(image.blob)) ?? (await fetchBlob(image.blob));
+    }
     if (!blob) return null;
     const url = URL.createObjectURL(blob);
     objectUrls.set(hash, url);

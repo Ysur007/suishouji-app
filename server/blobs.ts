@@ -103,6 +103,35 @@ export class BlobFiles {
     }
   }
 
+  /** 列出磁盘上所有 blob 文件名（只认 64 位 hex，临时文件不算） */
+  listHashes(): string[] {
+    try {
+      return fs.readdirSync(this.dir).filter((name) => isBlobHash(name));
+    } catch {
+      return [];
+    }
+  }
+
+  mtimeOf(hash: string): number | null {
+    if (!isBlobHash(hash)) return null;
+    try {
+      return fs.statSync(this.fileOf(hash)).mtimeMs;
+    } catch {
+      return null;
+    }
+  }
+
+  /** 删除 blob 文件；不存在视为已删 */
+  delete(hash: string): boolean {
+    if (!isBlobHash(hash)) return false;
+    try {
+      fs.unlinkSync(this.fileOf(hash));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   read(hash: string): Buffer | null {
     if (!isBlobHash(hash)) return null;
     try {

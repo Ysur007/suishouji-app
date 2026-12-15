@@ -187,7 +187,11 @@ class SyncClient {
         for (const op of batch) {
           const images = (op.data as { images?: unknown[] } | undefined)?.images;
           if (!Array.isArray(images)) continue;
-          for (const img of images) if (isImageRef(img)) hashes.add(img.blob);
+          for (const img of images) {
+            if (!isImageRef(img)) continue;
+            hashes.add(img.blob);
+            if (img.thumb) hashes.add(img.thumb.blob);
+          }
         }
         for (const hash of hashes) {
           if (!(await ensureUploaded(hash))) throw new Error('blob upload failed');

@@ -52,7 +52,7 @@ export function Composer({ overlay }: { overlay?: ReactNode } = {}) {
     // 先把图片字节存进本机缓存并登记引用，记录/Op 只带引用；
     // 服务端上传由同步层在发 Op 前完成，失败整批留在队列重试，不丢图
     const refs = await Promise.all(
-      images.map((img) => prepareImageRef(img.blob, { width: img.width, height: img.height })),
+      images.map((img) => prepareImageRef(img.blob, { width: img.width, height: img.height }, img.thumb)),
     );
     addMemo({ text, images: refs, folderId: targetId });
     for (const img of images) URL.revokeObjectURL(img.preview);

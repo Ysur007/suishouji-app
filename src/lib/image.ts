@@ -7,13 +7,23 @@
  */
 
 const MAX_EDGE = 1600;
+/** 缩略图长边：列表/卡片/时间线用，点开大图才加载原图 */
+export const THUMB_EDGE = 480;
 const QUALITY = 0.82;
 const ALPHA_QUALITY = 0.92;
+
+export interface PreparedThumb {
+  blob: Blob;
+  width: number;
+  height: number;
+}
 
 export interface PreparedImage {
   blob: Blob;
   width: number;
   height: number;
+  /** 长边约 480px 的缩略图；原图本身不大于缩略图时为 undefined（直接用原图） */
+  thumb?: PreparedThumb;
   /** 本地预览 objectURL，用完由调用方 revoke */
   preview: string;
 }
@@ -46,11 +56,12 @@ export async function fileToImage(file: File): Promise<PreparedImage> {
   const transparent = file.type !== 'image/jpeg' && hasAlpha(ctx, width, height);
 
   const supported = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(file.type);
-  const finish = (blob: Blob): PreparedImage => ({
+  const finish = async (blob: Blob): Promise<PreparedImage> => ({
     blob,
     width,
     height,
     preview: URL.createObjectURL(blob),
+    thumb: await makeThumbnail(img, transparent),
   });
 
   if (transparent) {
@@ -111,6 +122,49 @@ function hasAlpha(ctx: CanvasRenderingContext2D, width: number, height: number):
   } catch {
     // 读不到像素时按「可能透明」处理，宁可输出 webp 也不要黑边
     return true;
+  }
+}
+
+/**
+ * 从已解码图片生成缩略图（长边 THUMB_EDGE）。原图长边不大于缩略图时
+ * 返回 undefined，列表直接用原图，不多存一份。透明图走 WebP 保 alpha。
+ */
+export async function makeThumbnail(
+  img: HTMLImageElement,
+  transparent: boolean,
+): Promise<PreparedThumb | undefined> {
+  const longEdge = Math.max(img.width, img.height);
+  if (longEdge <= THUMB_EDGE) return undefined;
+  const scale = THUMB_EDGE / longEdge;
+  const width = Math.max(1, Math.round(img.width * scale));
+  const height = Math.max(1, Math.round(img.height * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return undefined;
+  ctx.imageSmoothingQuality = 'high';
+  if (!transparent) {
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, width, height);
+  }
+  ctx.drawImage(img, 0, 0, width, height);
+  const blob = transparent
+    ? ((await canvasBlob(canvas, 'image/webp', 0.85)) ?? (await canvasBlob(canvas, 'image/png')))
+    : await canvasBlob(canvas, 'image/jpeg', 0.8);
+  return blob ? { blob, width, height } : undefined;
+}
+
+/** 给已有图片字节（旧图补缩略图）生成缩略图；解码失败返回 undefined */
+export async function thumbnailForBlob(blob: Blob): Promise<PreparedThumb | undefined> {
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = await loadImage(url);
+    return await makeThumbnail(img, blob.type !== 'image/jpeg');
+  } catch {
+    return undefined;
+  } finally {
+    URL.revokeObjectURL(url);
   }
 }
 
