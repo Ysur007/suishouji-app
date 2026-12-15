@@ -9,7 +9,7 @@ type ServerMessage =
   | { type: 'ops'; seq: number; ops: Op[] }
   | { type: 'sync'; seq: number; ops: Op[] }
   | { type: 'reset'; seq: number; records: Array<Record<string, unknown>> }
-  | { type: 'ack'; seq: number; ids: string[] }
+  | { type: 'ack'; seq: number; ids: string[]; rejected?: Array<{ id: string; error: string }> }
   | { type: 'presence'; peers: Peer[] }
   | { type: 'groups'; groups: Group[] }
   | { type: 'unauthorized'; reason: string }
@@ -169,7 +169,7 @@ class SyncClient {
     if (!this.queue.length) return;
     const ws = this.ws;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    const batch = this.queue.splice(0, this.queue.length);
+    const batch = this.queue.splice(0, 200); // 服务端单消息上限 500，分批发送
     this.inflight.push(...batch);
     try {
       ws.send(JSON.stringify({ type: 'ops', ops: batch }));
@@ -306,7 +306,13 @@ class SyncClient {
       }
       case 'ack': {
         const ids = new Set(msg.ids);
+        const rejected = msg.rejected ?? [];
+        for (const r of rejected) ids.add(r.id);
         this.inflight = this.inflight.filter((o) => !ids.has(o.id));
+        if (rejected.length) {
+          // 被服务端拒绝的 Op 不再重试（重试也过不了校验），丢弃并告知用户
+          app.notify(`有 ${rejected.length} 条记录被服务端拒绝：${rejected[0].error}`, 'error');
+        }
         this.syncPendingCount();
         this.persistPending();
         void this.commit(msg.seq);
@@ -315,6 +321,7 @@ class SyncClient {
           lastAt: Date.now(),
           pending: this.queue.length + this.inflight.length,
         });
+        if (this.queue.length) this.flush();
         break;
       }
       case 'presence': {

@@ -84,6 +84,8 @@ export interface PublicUser {
 export interface TokenRow {
   userId: string;
   createdAt: number;
+  /** true 表示 tokens 的键已是 sha256(token)；缺失的是旧版明文键，加载时迁移 */
+  hashed?: boolean;
   /** 对外暴露的短 id（不下发 token 本身），用于「在线设备」列表与下线 */
   id?: string;
   /** 握手时上报的设备信息，老 token 可能没有 */
@@ -116,7 +118,7 @@ export type ServerMessage =
   | { type: 'ops'; seq: number; ops: StoredOp[] }
   | { type: 'sync'; seq: number; ops: StoredOp[] }
   | { type: 'reset'; seq: number; records: StoredRecord[] }
-  | { type: 'ack'; seq: number; ids: string[] }
+  | { type: 'ack'; seq: number; ids: string[]; rejected?: Array<{ id: string; error: string }> }
   | { type: 'presence'; peers: Peer[] }
   | { type: 'groups'; groups: GroupPublic[] }
   | { type: 'unauthorized'; reason: string }

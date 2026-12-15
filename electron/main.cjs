@@ -21,6 +21,9 @@ function startServer() {
   process.env.APP_ROOT = ROOT;
   process.env.DATA_DIR = path.join(app.getPath('userData'), 'data');
   process.env.PORT = String(PORT);
+  // 桌面端只给本机用：默认绑回环地址，别在局域网里开一个可注册的服务。
+  // 确实想让局域网设备连进来时，用 SSJ_HOST=0.0.0.0 显式开启。
+  process.env.HOST = (process.env.SSJ_HOST || '').trim() || '127.0.0.1';
 
   try {
     require(path.join(ROOT, 'dist-server', 'server.cjs'));

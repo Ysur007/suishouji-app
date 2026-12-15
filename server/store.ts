@@ -30,6 +30,40 @@ const USERNAME_RE = /^[a-zA-Z0-9_\u4e00-\u9fa5-]{2,24}$/;
 const MIN_PASSWORD = 6;
 const MAX_MEMBERS = 32;
 
+/* Op 校验上限：都给得很宽，正常使用碰不到，挡的是投毒与撑爆 db.json */
+export const MAX_OPS_PER_MESSAGE = 500;
+const MAX_OP_BYTES = 8 * 1024 * 1024;
+const MAX_TEXT_CHARS = 100_000;
+const MAX_IMAGE_CHARS = 4 * 1024 * 1024;
+const MAX_IMAGES_PER_MEMO = 8;
+const MAX_RECORDS_PER_USER = 100_000;
+const MAX_BYTES_PER_USER = 2 * 1024 * 1024 * 1024;
+/** HLC 时间戳允许领先服务器的容忍窗口（设备时钟不准） */
+const HLC_FUTURE_TOLERANCE_MS = 5 * 60_000;
+const ENTITY_KINDS = new Set(['memo', 'folder']);
+const HLC_RE = /^(\d{16})-(\d{4})-(.{1,64})$/;
+
+export interface RejectedOp {
+  id: string;
+  error: string;
+}
+
+export interface ApplyResult {
+  accepted: StoredOp[];
+  /** 应回 ack 的 op id：已接受 + 已存在/已被更新版本覆盖的（客户端可放心清掉） */
+  ackIds: string[];
+  rejected: RejectedOp[];
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+/** token 落库只存哈希：db.json 泄露时在线会话不能被直接冒用 */
+function tokenKey(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
 export type AuthResult = { ok: true; token: string; user: PublicUser } | { ok: false; error: string; code: number };
 export type GroupResult = { ok: true; group: GroupPublic } | { ok: false; error: string; code: number };
 
@@ -59,77 +93,158 @@ export class Store {
   private saveTimer: NodeJS.Timeout | null = null;
   private dirty = false;
   private seen = new Set<string>();
+  /** 每用户记录数 / 估算字节（配额用，启动时按个人空间播种，运行中增量维护） */
+  private userRecordCounts = new Map<string, number>();
+  private userBytes = new Map<string, number>();
 
   constructor(dir: string) {
     fs.mkdirSync(dir, { recursive: true });
     this.file = path.join(dir, 'db.json');
     this.db = this.load();
     for (const op of this.db.ops) this.seen.add(op.id);
+    for (const record of Object.values(this.db.records)) {
+      if (!record.spaceId.startsWith('u:')) continue;
+      const userId = record.spaceId.slice(2);
+      this.userRecordCounts.set(userId, (this.userRecordCounts.get(userId) ?? 0) + 1);
+      this.userBytes.set(
+        userId,
+        (this.userBytes.get(userId) ?? 0) + Buffer.byteLength(JSON.stringify(record)),
+      );
+    }
     // 旧版本数据刚迁移完，尽早在磁盘上落成新结构
     if (this.dirty) this.scheduleSave();
   }
 
+  /**
+   * 读 db.json。失败模式是这里的重点：
+   * - 文件不存在 = 首次启动，空库；
+   * - 文件存在但读不了 / 解析不了 / 结构不对 = 拒绝启动，把坏文件改名保留，
+   *   绝不静默重置成空库（那会让下一次写入把原数据彻底覆盖掉）。
+   */
   private load(): DB {
+    let raw: string;
     try {
-      const raw = fs.readFileSync(this.file, 'utf8');
-      const parsed = JSON.parse(raw) as { v?: number; [key: string]: unknown };
-      if (!parsed) throw new Error('empty');
-
-      if (parsed.v === 3 && parsed.records && parsed.users) {
-        const db = parsed as unknown as DB;
-        return {
-          v: 3,
-          seq: db.seq ?? 0,
-          minSeq: db.minSeq ?? db.seq ?? 0,
-          users: db.users,
-          tokens: db.tokens ?? {},
-          groups: db.groups ?? {},
-          records: db.records,
-          ops: db.ops ?? [],
-        };
+      raw = fs.readFileSync(this.file, 'utf8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return { v: 3, seq: 0, minSeq: 0, users: {}, tokens: {}, groups: {}, records: {}, ops: [] };
       }
-
-      // v2 → v3：记录键补上个人空间前缀
-      if (parsed.v === 2 && parsed.records && parsed.users) {
-        const old = parsed as unknown as {
-          seq: number;
-          minSeq?: number;
-          users: Record<string, UserRow>;
-          tokens?: Record<string, TokenRow>;
-          records: Record<string, StoredRecord>;
-          ops?: StoredOp[];
-        };
-        const records: Record<string, StoredRecord> = {};
-        for (const [key, value] of Object.entries(old.records)) {
-          const [userId, rest] = key.split('|');
-          if (!rest) continue;
-          records[`u:${userId}|${rest}`] = { ...value, spaceId: `u:${userId}` };
-        }
-        const ops = (old.ops ?? []).map((op) => ({
-          ...op,
-          spaceId: op.spaceId ?? `u:${op.userId}`,
-        }));
-        console.log(`[store] v2 → v3：${Object.keys(records).length} 条记录迁入个人空间`);
-        this.dirty = true;
-        return {
-          v: 3,
-          seq: old.seq ?? 0,
-          minSeq: old.minSeq ?? 0,
-          users: old.users,
-          tokens: old.tokens ?? {},
-          groups: {},
-          records,
-          ops,
-        };
-      }
-
-      if (parsed.v === 1) {
-        console.warn('[store] 检测到 v1 数据（无账号概念），已忽略旧记录并升级到 v3');
-      }
-    } catch {
-      /* 首次启动 */
+      throw new Error(
+        `[store] 读取数据文件失败：${this.file}（${(err as Error).message}）。` +
+          '为避免覆盖原数据已拒绝启动，请检查文件权限后重试。',
+      );
     }
-    return { v: 3, seq: 0, minSeq: 0, users: {}, tokens: {}, groups: {}, records: {}, ops: [] };
+
+    let parsed: { v?: number; [key: string]: unknown };
+    try {
+      parsed = JSON.parse(raw) as { v?: number; [key: string]: unknown };
+    } catch (err) {
+      throw this.corruptError(`JSON 解析失败（${(err as Error).message}）`);
+    }
+    if (!isPlainObject(parsed)) throw this.corruptError('顶层结构不是对象');
+
+    if (parsed.v === 3 || parsed.v === 2) {
+      const db = this.validateDb(parsed);
+      if (parsed.v === 3) {
+        return { ...db, tokens: this.migrateTokens(db.tokens) };
+      }
+      // v2 → v3：记录键补上个人空间前缀
+      const records: Record<string, StoredRecord> = {};
+      for (const [key, value] of Object.entries(db.records)) {
+        const [userId, rest] = key.split('|');
+        if (!rest) continue;
+        records[`u:${userId}|${rest}`] = { ...value, spaceId: `u:${userId}` };
+      }
+      const ops = db.ops.map((op) => ({
+        ...op,
+        spaceId: op.spaceId ?? `u:${op.userId}`,
+      }));
+      console.log(`[store] v2 → v3：${Object.keys(records).length} 条记录迁入个人空间`);
+      this.dirty = true;
+      return {
+        v: 3,
+        seq: db.seq,
+        minSeq: db.minSeq,
+        users: db.users,
+        tokens: this.migrateTokens(db.tokens),
+        groups: {},
+        records,
+        ops,
+      };
+    }
+
+    if (parsed.v === 1) {
+      // v1 是无账号概念的远古格式，历史上就是忽略旧记录升级；保持原行为
+      console.warn('[store] 检测到 v1 数据（无账号概念），已忽略旧记录并升级到 v3');
+      return { v: 3, seq: 0, minSeq: 0, users: {}, tokens: {}, groups: {}, records: {}, ops: [] };
+    }
+
+    throw this.corruptError(`未知的数据版本 v=${String(parsed.v)}`);
+  }
+
+  /** 坏文件改名保留后抛错；改名失败也要抛错，绝不带着空库继续跑 */
+  private corruptError(reason: string): Error {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const kept = `${this.file}.corrupt-${stamp}`;
+    let keptNote = `坏文件已改名保留为 ${kept}`;
+    try {
+      fs.renameSync(this.file, kept);
+    } catch (err) {
+      keptNote = `坏文件改名失败（${(err as Error).message}），原文件仍在 ${this.file}，请先手动备份它`;
+    }
+    return new Error(
+      `[store] 数据文件损坏：${reason}。${keptNote}。` +
+        '为避免覆盖原数据已拒绝启动。恢复方法：把同目录的 db.json.bak（或 db.json.bak-日期）' +
+        '改名为 db.json 后重启；确认不需要旧数据时，删掉坏文件即可全新启动。',
+    );
+  }
+
+  /** v2/v3 共通的结构校验；字段缺失可补默认，类型不对就是损坏 */
+  private validateDb(parsed: { [key: string]: unknown }): DB {
+    const bad = (field: string) => {
+      throw this.corruptError(`字段 ${field} 结构不正确`);
+    };
+    if (!isPlainObject(parsed.users)) bad('users');
+    if (!isPlainObject(parsed.records)) bad('records');
+    if (parsed.tokens !== undefined && !isPlainObject(parsed.tokens)) bad('tokens');
+    if (parsed.groups !== undefined && !isPlainObject(parsed.groups)) bad('groups');
+    if (parsed.ops !== undefined && !Array.isArray(parsed.ops)) bad('ops');
+    const seq = parsed.seq === undefined ? 0 : Number(parsed.seq);
+    const minSeq = parsed.minSeq === undefined ? seq : Number(parsed.minSeq);
+    if (!Number.isFinite(seq) || !Number.isFinite(minSeq)) bad('seq/minSeq');
+    return {
+      v: 3,
+      seq,
+      minSeq,
+      users: parsed.users as DB['users'],
+      tokens: (parsed.tokens ?? {}) as DB['tokens'],
+      groups: (parsed.groups ?? {}) as DB['groups'],
+      records: parsed.records as DB['records'],
+      ops: (parsed.ops ?? []) as DB['ops'],
+    };
+  }
+
+  /**
+   * 旧库的 tokens 键是明文 token，迁移为 sha256(token)，已有会话不掉线。
+   * 明文与哈希都是 64 位 hex 靠格式分不出来，所以用行上的 hashed 标记区分：
+   * 没标记的一律视为明文并重新键控，迁移后打标记。
+   */
+  private migrateTokens(tokens: Record<string, TokenRow>): Record<string, TokenRow> {
+    let migrated = 0;
+    const out: Record<string, TokenRow> = {};
+    for (const [key, row] of Object.entries(tokens)) {
+      if (row?.hashed) {
+        out[key] = row;
+      } else {
+        out[tokenKey(key)] = { ...row, hashed: true };
+        migrated += 1;
+      }
+    }
+    if (migrated) {
+      console.log(`[store] 已把 ${migrated} 个明文 token 迁移为哈希存储（会话不受影响）`);
+      this.dirty = true;
+    }
+    return out;
   }
 
   get seq(): number {
@@ -217,7 +332,7 @@ export class Store {
     user.hash = hashPassword(newPassword, user.salt);
     let dropped = 0;
     for (const [token, row] of Object.entries(this.db.tokens)) {
-      if (row.userId === userId && token !== keepToken) {
+      if (row.userId === userId && token !== tokenKey(keepToken)) {
         delete this.db.tokens[token];
         dropped += 1;
       }
@@ -228,9 +343,10 @@ export class Store {
 
   private issueToken(userId: string): string {
     const token = crypto.randomBytes(32).toString('hex');
-    this.db.tokens[token] = {
+    this.db.tokens[tokenKey(token)] = {
       userId,
       createdAt: Date.now(),
+      hashed: true,
       id: crypto.randomBytes(6).toString('hex'),
     };
     return token;
@@ -238,7 +354,7 @@ export class Store {
 
   /** 握手时把设备信息记到 token 上（老 token 顺手补一个 id） */
   touchToken(token: string, info: { name: string; platform: string; clientId: string }): void {
-    const row = this.db.tokens[token];
+    const row = this.db.tokens[tokenKey(token)];
     if (!row) return;
     if (!row.id) row.id = crypto.randomBytes(6).toString('hex');
     row.name = info.name.slice(0, 40);
@@ -282,7 +398,7 @@ export class Store {
 
   /** 某个 token 对应的对外设备 id（列表里标「本机」用） */
   deviceIdOfToken(token: string): string | null {
-    const row = this.db.tokens[token];
+    const row = this.db.tokens[tokenKey(token)];
     if (!row) return null;
     return row.id ?? null;
   }
@@ -292,7 +408,7 @@ export class Store {
     for (const [token, row] of Object.entries(this.db.tokens)) {
       if (row.userId !== userId) continue;
       if (row.id !== deviceId) continue;
-      if (token === keepToken) return false;
+      if (token === tokenKey(keepToken)) return false;
       delete this.db.tokens[token];
       this.scheduleSave();
       return true;
@@ -301,15 +417,15 @@ export class Store {
   }
 
   logout(token: string) {
-    if (this.db.tokens[token]) {
-      delete this.db.tokens[token];
+    if (this.db.tokens[tokenKey(token)]) {
+      delete this.db.tokens[tokenKey(token)];
       this.scheduleSave();
     }
   }
 
   userByToken(token: string | undefined): PublicUser | null {
     if (!token) return null;
-    const row = this.db.tokens[token];
+    const row = this.db.tokens[tokenKey(token)];
     if (!row) return null;
     const user = this.db.users[row.userId];
     return user ? { id: user.id, username: user.username } : null;
@@ -476,30 +592,127 @@ export class Store {
   /* ----------------------------- 数据 ----------------------------- */
 
   applyMany(ops: Op[], userId: string): StoredOp[] {
-    const spaces = this.spacesOf(userId);
-    const accepted: StoredOp[] = [];
-    for (const op of ops) {
-      const spaceId = op.spaceId || `u:${userId}`;
-      if (!spaces.has(spaceId)) continue; // 无权写入的空间直接丢弃
-      const stored = this.apply({ ...op, spaceId }, userId);
-      if (stored) accepted.push(stored);
-    }
-    if (accepted.length) this.scheduleSave();
-    return accepted;
+    return this.applyManyDetailed(ops, userId).accepted;
   }
 
-  private apply(op: Op, userId: string): StoredOp | null {
-    if (!op?.id || !op?.entityId || !op?.hlc || !op?.entity) return null;
-    const spaceId = op.spaceId || `u:${userId}`;
-    if (this.seen.has(op.id)) {
-      return this.db.ops.find((o) => o.id === op.id) ?? null;
+  /**
+   * 批量应用 Op。单条校验失败只拒绝该条，不影响同批合法 Op；
+   * 超过单消息条数上限的部分整批尾部拒绝。拒绝原因逐条返回，
+   * 调用方据此回 ack（只 ack 已接受/已存在/已被覆盖的，拒绝的单独告知客户端丢弃）。
+   */
+  applyManyDetailed(ops: Op[], userId: string): ApplyResult {
+    const spaces = this.spacesOf(userId);
+    const accepted: StoredOp[] = [];
+    const ackIds: string[] = [];
+    const rejected: RejectedOp[] = [];
+    const list = Array.isArray(ops) ? ops : [];
+    list.forEach((op, index) => {
+      const id = typeof op?.id === 'string' ? op.id : '';
+      if (index >= MAX_OPS_PER_MESSAGE) {
+        rejected.push({ id, error: `单条消息最多 ${MAX_OPS_PER_MESSAGE} 条 Op` });
+        return;
+      }
+      const spaceId = op?.spaceId || `u:${userId}`;
+      if (!spaces.has(spaceId)) {
+        rejected.push({ id, error: '无权写入这个空间' });
+        return;
+      }
+      const result = this.apply({ ...op, spaceId }, userId);
+      if (result.error) rejected.push({ id, error: result.error });
+      else {
+        ackIds.push(id);
+        if (result.stored) accepted.push(result.stored);
+      }
+    });
+    if (accepted.length) this.scheduleSave();
+    return { accepted, ackIds, rejected };
+  }
+
+  /** Op 结构与配额校验；返回错误文案或 null（通过）。opBytes 为序列化大小 */
+  private validateOp(op: Op, userId: string, isNewRecord: boolean): { error: string } | { bytes: number } {
+    if (!isPlainObject(op)) return { error: 'Op 不是对象' };
+    for (const field of ['id', 'entityId', 'clientId'] as const) {
+      const v = op[field];
+      if (typeof v !== 'string' || !v || v.length > 128) return { error: `Op.${field} 不合法` };
+    }
+    if (!ENTITY_KINDS.has(op.entity)) return { error: `未知实体类型：${String(op.entity)}` };
+    if (op.kind !== 'put' && op.kind !== 'del') return { error: `未知 Op 类型：${String(op.kind)}` };
+
+    const hlc = typeof op.hlc === 'string' ? op.hlc.match(HLC_RE) : null;
+    if (!hlc) return { error: 'HLC 格式不正确' };
+    const ts = Number(hlc[1]);
+    if (!Number.isFinite(ts) || ts <= 0) return { error: 'HLC 时间戳不正确' };
+    if (ts > Date.now() + HLC_FUTURE_TOLERANCE_MS) {
+      return { error: 'HLC 时间戳太靠前（设备时钟可能不准），已拒绝以免锁死记录' };
     }
 
-    const key = recordKey(spaceId, op.entity, op.entityId);
-    const existing = this.db.records[key];
+    let bytes: number;
+    try {
+      bytes = Buffer.byteLength(JSON.stringify(op));
+    } catch {
+      return { error: 'Op 无法序列化' };
+    }
+    if (bytes > MAX_OP_BYTES) return { error: `单条 Op 超过 ${MAX_OP_BYTES / 1024 / 1024}MB 上限` };
+
+    if (op.kind === 'put') {
+      if (!isPlainObject(op.data)) return { error: 'put Op 缺少 data 对象' };
+      const data = op.data;
+      if (typeof data.text === 'string' && data.text.length > MAX_TEXT_CHARS) {
+        return { error: `文本超过 ${MAX_TEXT_CHARS} 字上限` };
+      }
+      if (typeof data.name === 'string' && data.name.length > 200) {
+        return { error: '名称过长' };
+      }
+      if (data.images !== undefined) {
+        if (!Array.isArray(data.images) || data.images.length > MAX_IMAGES_PER_MEMO) {
+          return { error: `图片最多 ${MAX_IMAGES_PER_MEMO} 张` };
+        }
+        for (const img of data.images) {
+          if (typeof img !== 'string' || img.length > MAX_IMAGE_CHARS) {
+            return { error: '单张图片数据过大' };
+          }
+        }
+      }
+      // 其余字符串字段兜底限长（images 已单独判过）
+      for (const [key, value] of Object.entries(data)) {
+        if (key === 'images' || key === 'text') continue;
+        if (typeof value === 'string' && value.length > MAX_TEXT_CHARS) {
+          return { error: `字段 ${key} 过长` };
+        }
+      }
+    }
+
+    if (isNewRecord && (this.userRecordCounts.get(userId) ?? 0) >= MAX_RECORDS_PER_USER) {
+      return { error: `记录数已达上限（${MAX_RECORDS_PER_USER} 条）` };
+    }
+    if ((this.userBytes.get(userId) ?? 0) + bytes > MAX_BYTES_PER_USER) {
+      return { error: '数据量已达上限' };
+    }
+    return { bytes };
+  }
+
+  private apply(
+    op: Op,
+    userId: string,
+  ): { stored: StoredOp | null; error?: string } {
+    const spaceId = op.spaceId || `u:${userId}`;
+    if (typeof op?.id === 'string' && this.seen.has(op.id)) {
+      // 已收过：只 ack，不再进 accepted 重复广播
+      return { stored: null };
+    }
+
+    const key =
+      typeof op?.entity === 'string' && typeof op?.entityId === 'string'
+        ? recordKey(spaceId, op.entity, op.entityId)
+        : '';
+    const existing = key ? this.db.records[key] : undefined;
+    const check = this.validateOp(op, userId, !existing);
+    if ('error' in check) return { stored: null, error: check.error };
+
     if (existing && existing.hlc >= op.hlc) {
+      // 已被更新版本覆盖：不算拒绝，ack 掉让客户端清队列
       this.seen.add(op.id);
-      return null;
+      return { stored: null };
     }
 
     this.seen.add(op.id);
@@ -507,6 +720,10 @@ export class Store {
     const stored: StoredOp = { ...op, spaceId, seq: this.db.seq, userId };
     this.db.ops.push(stored);
     this.dirty = true;
+    if (!existing) {
+      this.userRecordCounts.set(userId, (this.userRecordCounts.get(userId) ?? 0) + 1);
+    }
+    this.userBytes.set(userId, (this.userBytes.get(userId) ?? 0) + check.bytes);
 
     if (op.kind === 'del') {
       this.db.records[key] = {
@@ -534,7 +751,7 @@ export class Store {
       this.db.minSeq = this.db.ops[0]?.seq ?? this.db.seq;
       this.dirty = true;
     }
-    return stored;
+    return { stored };
   }
 
   /** 只返回该用户可见空间的增量；since 过旧时返回 null 由调用方改发快照 */
@@ -596,6 +813,7 @@ export class Store {
   }
 
   private scheduleSave() {
+    this.dirty = true;
     if (this.saveTimer) return;
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null;
@@ -603,16 +821,72 @@ export class Store {
     }, 120);
   }
 
-  flush() {
-    if (!this.dirty) return;
-    this.dirty = false;
-    const tmp = `${this.file}.tmp`;
+  /**
+   * 落盘：写临时文件 → fsync 文件 → 备份当前 db.json → rename → fsync 目录。
+   * dirty 只在全部成功后清；失败保留 dirty 并记录，下次写入会重试。
+   * 备份：db.json.bak 永远是上一次成功写入前的版本，另按天留一份、保留最近 3 天。
+   * 备份失败不阻断主写入（主数据优先），但会打日志。
+   */
+  flush(): boolean {
+    if (!this.dirty) return true;
+    const tmp = `${this.file}.tmp-${process.pid}`;
     try {
-      fs.writeFileSync(tmp, JSON.stringify(this.db), 'utf8');
+      const payload = JSON.stringify(this.db);
+      const fd = fs.openSync(tmp, 'w', 0o600);
+      try {
+        fs.writeFileSync(fd, payload, 'utf8');
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      this.backupCurrent();
       fs.renameSync(tmp, this.file);
+      this.fsyncDir();
+      this.dirty = false;
+      return true;
     } catch (err) {
-      console.error('[store] 写入失败', err);
-      this.dirty = true;
+      console.error('[store] 写入失败（dirty 保留，下次写入重试）', err);
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        /* 临时文件可能还没建出来 */
+      }
+      return false;
+    }
+  }
+
+  private backupCurrent() {
+    if (!fs.existsSync(this.file)) return;
+    try {
+      fs.copyFileSync(this.file, `${this.file}.bak`);
+      const day = new Date().toISOString().slice(0, 10);
+      const daily = `${this.file}.bak-${day}`;
+      if (!fs.existsSync(daily)) fs.copyFileSync(this.file, daily);
+      // 按天备份只留最近 3 份
+      const dir = path.dirname(this.file);
+      const prefix = `${path.basename(this.file)}.bak-`;
+      const dailies = fs
+        .readdirSync(dir)
+        .filter((name) => name.startsWith(prefix) && /^\d{4}-\d{2}-\d{2}$/.test(name.slice(prefix.length)))
+        .sort();
+      for (const stale of dailies.slice(0, Math.max(0, dailies.length - 3))) {
+        fs.unlinkSync(path.join(dir, stale));
+      }
+    } catch (err) {
+      console.error('[store] 备份 db.json 失败（不影响主写入）', err);
+    }
+  }
+
+  private fsyncDir() {
+    try {
+      const fd = fs.openSync(path.dirname(this.file), 'r');
+      try {
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      /* Windows 等平台不支持目录 fsync，忽略 */
     }
   }
 }
