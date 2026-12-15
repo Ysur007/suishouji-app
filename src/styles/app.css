@@ -5851,3 +5851,37 @@ textarea.field__input {
   flex: 0 0 auto;
   min-width: 96px;
 }
+
+/* 列表窗口化：展开更早记录 / 显示更多 */
+.loadEarlier {
+  align-self: center;
+  margin: 4px auto 12px;
+  padding: 7px 16px;
+  border: 1px solid var(--line, #e5e5e5);
+  border-radius: 999px;
+  background: var(--surface, #fff);
+  color: var(--ink-3, #737373);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.loadEarlier:hover { color: var(--ink-1, #171717); }
+.loadMore {
+  display: block;
+  margin: 16px auto 8px;
+  padding: 8px 20px;
+  border: 1px solid var(--line, #e5e5e5);
+  border-radius: 999px;
+  background: var(--surface, #fff);
+  color: var(--ink-3, #737373);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.loadMore:hover { color: var(--ink-1, #171717); }
+.view-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 40vh;
+  color: var(--ink-4, #a3a3a3);
+  font-size: 13px;
+}

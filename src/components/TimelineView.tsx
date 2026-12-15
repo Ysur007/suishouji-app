@@ -4,6 +4,7 @@ import { formatGap, formatSpan, formatTime, relativeTime } from '../lib/format';
 import { folderName, liveMemos, useApp } from '../lib/store';
 import { buildTimeline } from '../lib/timeline';
 import { useUI } from '../lib/ui';
+import { growVisible, takeByNodeBudget } from '../lib/window';
 import { IconArrowDown, IconFolder, IconImage, IconPin } from './Icons';
 import { MemoImage } from './MemoImage';
 import { SyncBadge } from './SyncBadge';
@@ -16,6 +17,7 @@ export function TimelineView() {
   const openSheet = useUI((s) => s.open);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [atBottom, setAtBottom] = useState(false);
+  const [nodeBudget, setNodeBudget] = useState(120);
 
   const viewBucket = useApp((s) => s.viewBucket);
   const list = useMemo(
@@ -23,6 +25,11 @@ export function TimelineView() {
     [memos, viewBucket],
   );
   const timeline = useMemo(() => buildTimeline(list, clientId), [list, clientId]);
+  // 窗口化：先渲染前 nodeBudget 个节点，避免几千条时整页 DOM 爆炸
+  const windowed = useMemo(
+    () => takeByNodeBudget(timeline.days, nodeBudget),
+    [timeline.days, nodeBudget],
+  );
   const todayCount = useMemo(() => {
     const today = new Date();
     return list.filter((m) => {
@@ -47,8 +54,12 @@ export function TimelineView() {
   }, [list.length]);
 
   const jumpToLatest = () => {
-    const el = scrollRef.current;
-    if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    // 最新在最底部：先展开全部节点，再滚动到底
+    setNodeBudget(timeline.total);
+    requestAnimationFrame(() => {
+      const el = scrollRef.current;
+      if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    });
   };
 
   return (
@@ -97,7 +108,7 @@ export function TimelineView() {
               </div>
 
               <div className="timeline">
-                {timeline.days.map((day) => (
+                {windowed.groups.map((day) => (
                   <section className="tl-day" key={day.key}>
                     <div className="tl-day__head">
                       <div className="tl-day__time" />
@@ -194,6 +205,14 @@ export function TimelineView() {
                   </section>
                 ))}
               </div>
+              {windowed.hasMore && (
+                <button
+                  className="loadMore"
+                  onClick={() => setNodeBudget((v) => growVisible(v, timeline.total, 120))}
+                >
+                  显示更多（还有 {timeline.total - windowed.shown} 条）
+                </button>
+              )}
             </>
           )}
         </div>

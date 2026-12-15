@@ -1,8 +1,9 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { dayKey, dayLabel, greeting } from '../lib/format';
 import { folderName, isMyMemo, memosInSpace, useApp } from '../lib/store';
 import type { Memo } from '../lib/types';
 import { useUI } from '../lib/ui';
+import { INITIAL_VISIBLE, growVisible, windowStart } from '../lib/window';
 import { Composer } from './Composer';
 import { MenuHost, useMenu } from './ContextMenu';
 import { IconArrowDown, IconFolder, IconUsers } from './Icons';
@@ -40,6 +41,12 @@ export function RecordView() {
   const [selectMode, setSelectMode] = useState(false);
   const [picked, setPicked] = useState<Set<string>>(() => new Set());
   const [confirmDelete, setConfirmDelete] = useState(false);
+  // 窗口化：只渲染尾部最近 visibleCount 条，上滑到顶部逐批展开更早的
+  const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE);
+  const anchorRef = useRef<{ height: number; top: number } | null>(null);
+  const expandingRef = useRef(false);
+  const prevLenRef = useRef(0);
+  const loadEarlierRef = useRef<() => void>(() => {});
 
   const group = activeSpace.startsWith('g:') ? groups[activeSpace.slice(2)] : null;
   const list = useMemo(
@@ -47,11 +54,15 @@ export function RecordView() {
     [memos, activeSpace, viewBucket],
   );
 
+  const start = windowStart(list.length, visibleCount);
+  const windowed = useMemo(() => list.slice(start), [list, start]);
+  const hasEarlier = start > 0;
+
   const items = useMemo(() => {
     const out: Item[] = [];
     let lastDay = '';
     let i = 0;
-    for (const memo of list) {
+    for (const memo of windowed) {
       const key = dayKey(memo.createdAt);
       if (key !== lastDay) {
         out.push({ type: 'day', key, label: dayLabel(memo.createdAt) });
@@ -61,12 +72,35 @@ export function RecordView() {
       i += 1;
     }
     return out;
-  }, [list]);
+  }, [windowed]);
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, []);
+
+  const loadEarlier = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el || expandingRef.current || start === 0) return;
+    expandingRef.current = true;
+    // 展开前记下滚动高度与位置，展开后按高度差补偿，视口内容不跳
+    anchorRef.current = { height: el.scrollHeight, top: el.scrollTop };
+    setVisibleCount((v) => growVisible(v, list.length));
+  }, [list.length, start]);
+
+  useLayoutEffect(() => {
+    loadEarlierRef.current = hasEarlier ? loadEarlier : () => {};
+  }, [hasEarlier, loadEarlier]);
+
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    const anchor = anchorRef.current;
+    if (el && anchor) {
+      el.scrollTop = anchor.top + (el.scrollHeight - anchor.height);
+      anchorRef.current = null;
+    }
+    expandingRef.current = false;
+  }, [visibleCount]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -75,6 +109,7 @@ export function RecordView() {
       const near = el.scrollHeight - el.scrollTop - el.clientHeight < 180;
       stick.current = near;
       setAtBottom(near);
+      if (el.scrollTop < 300) loadEarlierRef.current();
     };
     el.addEventListener('scroll', onScroll, { passive: true });
     return () => el.removeEventListener('scroll', onScroll);
@@ -82,8 +117,15 @@ export function RecordView() {
 
   useEffect(() => {
     const el = scrollRef.current;
+    const delta = list.length - prevLenRef.current;
+    prevLenRef.current = list.length;
     if (!el) return;
-    if (stick.current) el.scrollTop = el.scrollHeight;
+    if (stick.current) {
+      el.scrollTop = el.scrollHeight;
+    } else if (delta > 0) {
+      // 正在翻旧记录时来了新消息：窗口同步长大，正在看的内容不被顶走
+      setVisibleCount((v) => v + delta);
+    }
   }, [list.length]);
 
   // 分享成功 → 退出多选（否则底部一直挂着「已选 N 条」）
@@ -99,6 +141,10 @@ export function RecordView() {
     setSelectMode(false);
     setPicked(new Set());
     setConfirmDelete(false);
+    setVisibleCount(INITIAL_VISIBLE);
+    stick.current = true;
+    const el = scrollRef.current;
+    if (el) requestAnimationFrame(() => { el.scrollTop = el.scrollHeight; });
   }, [activeSpace, viewBucket]);
 
   // Android 返回键：多选态下先退多选，而不是一路退到桌面（见 lib/backbutton.ts）。
@@ -122,7 +168,7 @@ export function RecordView() {
     setPicked(new Set([id]));
   }
 
-  function togglePick(id: string) {
+  const togglePick = useCallback((id: string) => {
     setPicked((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -130,7 +176,18 @@ export function RecordView() {
       return next;
     });
     setConfirmDelete(false);
-  }
+  }, []);
+
+  // 稳定回调：MemoBubble 已 memo，内联箭头函数会让整列气泡重渲染
+  const handleOpen = useCallback(
+    (m: Memo) => openSheet({ kind: 'editor', memoId: m.id }),
+    [openSheet],
+  );
+  const handleMenu = useCallback(
+    (x: number, y: number, m: Memo) => openMenu(x, y, m.id),
+    [openMenu],
+  );
+  const handleImage = useCallback((src: string) => openLightbox(src), [openLightbox]);
 
   function exitSelect() {
     setSelectMode(false);
@@ -194,6 +251,11 @@ export function RecordView() {
             <EmptyStream />
           ) : (
             <div className="stream" data-selecting={selectMode ? 'true' : undefined}>
+              {hasEarlier && (
+                <button className="loadEarlier" onClick={loadEarlier}>
+                  查看更早的记录（还有 {start} 条）
+                </button>
+              )}
               {items.map((item) =>
                 item.type === 'day' ? (
                   <div className="day" key={`d-${item.key}`}>
@@ -208,12 +270,12 @@ export function RecordView() {
                     authorLabel={group && item.memo.ownerId !== user?.id ? item.memo.ownerName : null}
                     fresh={Boolean(remoteHits[item.memo.id])}
                     folderLabel={folderName(folders, item.memo.folderId)}
-                    onOpen={(m) => openSheet({ kind: 'editor', memoId: m.id })}
-                    onMenu={(x, y, m) => openMenu(x, y, m.id)}
-                    onImage={(src) => openLightbox(src)}
+                    onOpen={handleOpen}
+                    onMenu={handleMenu}
+                    onImage={handleImage}
                     selectable={selectMode}
                     picked={picked.has(item.memo.id)}
-                    onPick={() => togglePick(item.memo.id)}
+                    onPick={togglePick}
                   />
                 ),
               )}
