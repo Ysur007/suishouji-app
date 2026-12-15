@@ -2,6 +2,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { Rail } from './components/Rail';
 import { RecordView } from './components/RecordView';
+import { ReminderHost } from './components/ReminderHost';
 import { SidePanel } from './components/SidePanel';
 import { TabBar } from './components/TabBar';
 import { Toast } from './components/Toast';
@@ -192,6 +193,7 @@ export default function App() {
       <Suspense fallback={null}>
         <SheetHost />
       </Suspense>
+      <ReminderHost />
       <Toast />
     </div>
   );

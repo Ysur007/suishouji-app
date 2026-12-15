@@ -1,8 +1,9 @@
 import { motion } from 'motion/react';
-import { memo as reactMemo, useCallback, type MouseEvent } from 'react';
+import { memo as reactMemo, useCallback, useEffect, useState, type MouseEvent } from 'react';
 import type { Memo } from '../lib/types';
 import { formatTime } from '../lib/format';
-import { BrandGlyph, IconCheck, IconFolder, IconMore } from './Icons';
+import { formatReminderAt, parseReminder, repeatLabel } from '../lib/reminder';
+import { BrandGlyph, IconBell, IconCheck, IconFolder, IconMore } from './Icons';
 import { useLongPress } from './ContextMenu';
 import { MemoImage } from './MemoImage';
 
@@ -38,6 +39,14 @@ export const MemoBubble = reactMemo(function MemoBubble({
   onPick,
 }: Props) {
   const press = useLongPress((point) => onMenu(point.x, point.y, memo));
+  const reminder = memo.doneAt ? undefined : parseReminder(memo.reminder);
+  const [now, setNow] = useState(() => Date.now());
+  // 有提醒的气泡每分钟刷新一次，跨过到期点能自己变成「已逾期」
+  useEffect(() => {
+    if (!reminder) return;
+    const t = window.setInterval(() => setNow(Date.now()), 60_000);
+    return () => window.clearInterval(t);
+  }, [reminder?.at]);
 
   // 稳定回调：MemoImage 已 memo，内联箭头函数会让它每次都重渲染
   const handleImage = useCallback(
@@ -88,7 +97,7 @@ export const MemoBubble = reactMemo(function MemoBubble({
       <div className="row__main">
         {side === 'them' && authorLabel ? <div className="row__author">{authorLabel}</div> : null}
       <div
-        className={`bubble${fresh ? ' bubble--just' : ''}${
+        className={`bubble${fresh ? ' bubble--just' : ''}${memo.doneAt ? ' bubble--done' : ''}${
           memo.text.trim() === '' && memo.images.length > 0 ? ' bubble--media' : ''
         }`}
         {...press}
@@ -132,6 +141,24 @@ export const MemoBubble = reactMemo(function MemoBubble({
           <span className="bubble__tag">
             <IconFolder />
             {folderLabel}
+          </span>
+        ) : null}
+
+        {reminder ? (
+          <span
+            className="bubble__tag bubble__tag--reminder"
+            data-overdue={reminder.at <= now ? 'true' : undefined}
+          >
+            <IconBell />
+            {formatReminderAt(reminder.at, now)}
+            {repeatLabel(reminder.repeat) ? ` · ${repeatLabel(reminder.repeat)}` : ''}
+          </span>
+        ) : null}
+
+        {memo.doneAt ? (
+          <span className="bubble__tag">
+            <IconCheck />
+            已完成
           </span>
         ) : null}
 

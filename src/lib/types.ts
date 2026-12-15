@@ -43,6 +43,18 @@ export function isImageRef(value: unknown): value is ImageRef {
   );
 }
 
+export type ReminderRepeat = 'daily' | 'weekly';
+
+/**
+ * 记录上的提醒。at 是绝对时间戳（毫秒），快捷选项按本机时区算好再存，
+ * 换时区/换设备看到的仍是同一个时刻。旧客户端不认识这个字段会原样保留在
+ * 快照里（服务端也不剥离未知字段），只是不展示、不触发。
+ */
+export interface Reminder {
+  at: number;
+  repeat?: ReminderRepeat;
+}
+
 export interface Memo {
   id: string;
   /** 创建者设备 id，用于「来自哪台设备」的展示 */
@@ -60,6 +72,10 @@ export interface Memo {
    * 存在记录上而不是 localStorage，是为了换设备 / 换浏览器时勾选还在（跟着 op 同步）。
    */
   todoDone?: Record<string, number>;
+  /** 到期提醒；完成待办时一并清除 */
+  reminder?: Reminder;
+  /** 整条记录标为完成的时间；有值时不再提醒 */
+  doneAt?: number;
   text: string;
   images: MemoImage[];
   folderId: string | null;

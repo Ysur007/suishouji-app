@@ -12,6 +12,7 @@ import { BrandGlyph, IconChat, IconLayers, IconRecord, IconUser } from './Icons'
 import { navigate, useRoute } from '../lib/router';
 import { goRecord } from '../lib/nav';
 import { useApp } from '../lib/store';
+import { useOverdueCount } from '../lib/useOverdue';
 
 const ITEMS = [
   { path: '/', label: '记录', icon: <IconRecord /> },
@@ -24,6 +25,7 @@ export function Rail() {
   const route = useRoute();
   const user = useApp((s) => s.user);
   const lastUser = useApp((s) => s.lastUser);
+  const overdue = useOverdueCount();
 
   const me = user ?? lastUser;
 
@@ -50,6 +52,11 @@ export function Rail() {
               onClick={() => (item.path === '/' ? goRecord() : navigate(item.path))}
             >
               {item.icon}
+              {item.path === '/' && overdue > 0 ? (
+                <span className="reminder-badge reminder-badge--rail" aria-label={`${overdue} 条提醒已逾期`}>
+                  {overdue}
+                </span>
+              ) : null}
             </button>
           );
         })}

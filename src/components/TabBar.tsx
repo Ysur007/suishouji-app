@@ -2,6 +2,7 @@ import { motion } from 'motion/react';
 import { IconChat, IconLayers, IconRecord, IconUser } from './Icons';
 import { navigate, useRoute } from '../lib/router';
 import { goRecord } from '../lib/nav';
+import { useOverdueCount } from '../lib/useOverdue';
 
 /**
  * 移动端一级导航：和桌面左侧的 Rail 一一对应，只是换成横向。
@@ -9,6 +10,7 @@ import { goRecord } from '../lib/nav';
  */
 export function TabBar() {
   const route = useRoute();
+  const overdue = useOverdueCount();
 
   const tabs = [
     { path: '/', label: '记录', icon: <IconRecord /> },
@@ -41,6 +43,11 @@ export function TabBar() {
               />
             )}
             {t.icon}
+            {t.path === '/' && overdue > 0 ? (
+              <span className="reminder-badge reminder-badge--tab" aria-label={`${overdue} 条提醒已逾期`}>
+                {overdue}
+              </span>
+            ) : null}
             <span>{t.label}</span>
           </button>
         ))}
