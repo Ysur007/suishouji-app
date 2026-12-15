@@ -947,6 +947,21 @@ export class Store {
           }
         }
       }
+      // 提醒字段：结构不合法直接拒绝，避免脏数据同步到所有设备
+      if (data.reminder !== undefined) {
+        const r = data.reminder as Record<string, unknown>;
+        const at = isPlainObject(r) ? Number(r.at) : NaN;
+        if (!isPlainObject(r) || !Number.isFinite(at) || at <= 0) {
+          return { error: '提醒时间不合法' };
+        }
+        if (r.repeat !== undefined && r.repeat !== 'daily' && r.repeat !== 'weekly') {
+          return { error: '提醒重复方式不合法' };
+        }
+      }
+      if (data.doneAt !== undefined) {
+        const doneAt = Number(data.doneAt);
+        if (!Number.isFinite(doneAt) || doneAt <= 0) return { error: '完成时间不合法' };
+      }
       // 其余字符串字段兜底限长（images 已单独判过）
       for (const [key, value] of Object.entries(data)) {
         if (key === 'images' || key === 'text') continue;

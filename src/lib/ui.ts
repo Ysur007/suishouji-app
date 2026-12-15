@@ -14,6 +14,8 @@ export type Sheet =
   | { kind: 'export' }
   | { kind: 'share'; memoIds: string[] }
   | { kind: 'group'; groupId: string }
+  | { kind: 'reminder'; memoId: string }
+  | { kind: 'reminders' }
   | null;
 
 interface UIState {

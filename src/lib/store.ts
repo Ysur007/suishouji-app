@@ -6,6 +6,7 @@ import { emitAuthChange, emitOp } from './bus';
 import { debounce, idbDel, idbDelPrefix, idbGet, idbSet } from './idb';
 import { configureClock, nextHLC, observeHLC } from './hlc';
 import { planImport } from './backup-format';
+import { parseReminder } from './reminder';
 import type { Folder, GlyphKey, Group, Memo, MemoImage, Op, Peer, SyncState, Tab, Toast, ToneKey } from './types';
 
 const uid = () =>
@@ -129,7 +130,9 @@ interface AppState {
   addMemo: (input: { text: string; images?: MemoImage[]; folderId?: string | null }) => string;
   updateMemo: (
     id: string,
-    patch: Partial<Pick<Memo, 'text' | 'folderId' | 'images' | 'pinned' | 'todoDone'>>,
+    patch: Partial<
+      Pick<Memo, 'text' | 'folderId' | 'images' | 'pinned' | 'todoDone' | 'reminder' | 'doneAt'>
+    >,
   ) => void;
   deleteMemo: (id: string) => void;
   togglePin: (id: string) => void;
@@ -587,6 +590,9 @@ export const useApp = create<AppState>((set, get) => ({
       const id = uid();
       const copy: Memo = {
         ...memo,
+        // 提醒与完成状态是个人待办，不带进群副本（否则全群都会被提醒）
+        reminder: undefined,
+        doneAt: undefined,
         id,
         spaceId: `g:${groupId}`,
         folderId: null,
@@ -771,6 +777,12 @@ export const useApp = create<AppState>((set, get) => ({
           images: Array.isArray(raw.images) ? (raw.images as MemoImage[]) : [],
           folderId: (raw.folderId as string | null) ?? null,
           pinned: Boolean(raw.pinned),
+          reminder: parseReminder(raw.reminder),
+          doneAt: Number.isFinite(Number(raw.doneAt)) && Number(raw.doneAt) > 0 ? Number(raw.doneAt) : undefined,
+          todoDone:
+            raw.todoDone && typeof raw.todoDone === 'object'
+              ? (raw.todoDone as Record<string, number>)
+              : undefined,
           createdAt: Number(raw.createdAt ?? now),
           updatedAt: now,
           hlc,

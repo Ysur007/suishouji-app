@@ -2,7 +2,18 @@ import type { Memo } from '../lib/types';
 import { useApp } from '../lib/store';
 import { useUI } from '../lib/ui';
 import type { MenuAction } from './ContextMenu';
-import { IconCopy, IconEdit, IconFolder, IconPin, IconSelect, IconShare, IconTrash } from './Icons';
+import { completionPatch, formatReminderAt, parseReminder } from '../lib/reminder';
+import {
+  IconBell,
+  IconCheck,
+  IconCopy,
+  IconEdit,
+  IconFolder,
+  IconPin,
+  IconSelect,
+  IconShare,
+  IconTrash,
+} from './Icons';
 
 /**
  * 一条记录的右键动作。
@@ -36,6 +47,23 @@ export function memoActions(memo: Memo, handlers?: { onMultiSelect?: () => void 
       label: '编辑',
       icon: <IconEdit />,
       onClick: () => open({ kind: 'editor', memoId: memo.id }),
+    },
+    {
+      key: 'remind',
+      label: parseReminder(memo.reminder)
+        ? `提醒 · ${formatReminderAt(memo.reminder!.at, Date.now())}`
+        : '提醒我',
+      icon: <IconBell />,
+      onClick: () => open({ kind: 'reminder', memoId: memo.id }),
+    },
+    {
+      key: 'done',
+      label: memo.doneAt ? '取消完成' : '标为完成',
+      icon: <IconCheck />,
+      onClick: () => {
+        useApp.getState().updateMemo(memo.id, completionPatch(!memo.doneAt, Date.now()));
+        useApp.getState().notify(memo.doneAt ? '已取消完成' : '已完成，提醒已清除');
+      },
     },
     {
       key: 'pin',

@@ -6,7 +6,8 @@ import { useUI } from '../lib/ui';
 import { INITIAL_VISIBLE, growVisible, windowStart } from '../lib/window';
 import { Composer } from './Composer';
 import { MenuHost, useMenu } from './ContextMenu';
-import { IconArrowDown, IconFolder, IconUsers } from './Icons';
+import { overdueCount } from '../lib/reminder';
+import { IconArrowDown, IconBell, IconFolder, IconUsers } from './Icons';
 import { MemoBubble } from './MemoBubble';
 import { memoActions } from './memoActions';
 import { SyncBadge } from './SyncBadge';
@@ -228,6 +229,17 @@ export function RecordView() {
         }
         actions={
           <>
+            <button
+              className="icon-btn reminder-entry"
+              aria-label="提醒列表"
+              title="提醒"
+              onClick={() => openSheet({ kind: 'reminders' })}
+            >
+              <IconBell />
+              {overdueCount(memos, Date.now()) > 0 ? (
+                <span className="reminder-badge">{overdueCount(memos, Date.now())}</span>
+              ) : null}
+            </button>
             {group ? (
               <button
                 className="icon-btn"

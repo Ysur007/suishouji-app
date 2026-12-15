@@ -11,6 +11,7 @@ import { DeviceNameBody, PasswordBody } from './AccountSecurity';
 import { DevicesBody } from './DevicesSheet';
 import { ExportBody } from './ExportSheet';
 import { ShareBody } from './ShareSheet';
+import { ReminderBody, RemindersBody } from './ReminderSheet';
 
 export function SheetHost() {
   const sheet = useUI((s) => s.sheet);
@@ -21,8 +22,10 @@ export function SheetHost() {
   const key = sheet
     ? sheet.kind === 'editor'
       ? `editor:${sheet.memoId}`
-      : sheet.kind === 'rename-folder'
-        ? `rename:${sheet.folderId}`
+      : sheet.kind === 'reminder'
+        ? `reminder:${sheet.memoId}`
+        : sheet.kind === 'rename-folder'
+          ? `rename:${sheet.folderId}`
         : sheet.kind === 'group'
             ? `group:${sheet.groupId}`
             : sheet.kind
@@ -48,6 +51,8 @@ export function SheetHost() {
             {sheet.kind === 'devices' && <DevicesBody onClose={close} />}
             {sheet.kind === 'export' && <ExportBody onClose={close} />}
             {sheet.kind === 'share' && <ShareBody memoIds={sheet.memoIds} onClose={close} />}
+            {sheet.kind === 'reminder' && <ReminderBody memoId={sheet.memoId} onClose={close} />}
+            {sheet.kind === 'reminders' && <RemindersBody onClose={close} />}
           </SheetFrame>
         )}
       </AnimatePresence>
