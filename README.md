@@ -62,7 +62,11 @@ npm start         # 8787 单端口同时提供页面、API 与 WebSocket
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
 | `PORT` | `8787` | 服务端口 |
+| `HOST` | 空（所有网卡） | 监听地址。Docker/自部署不设即可；只想本机访问设 `127.0.0.1`（Electron 桌面端默认就是回环地址，`SSJ_HOST=0.0.0.0` 可显式开放局域网） |
 | `DATA_DIR` | `./data` | 数据目录（单文件 `db.json`） |
+| `ALLOW_REGISTRATION` | `1` | 开放注册开关。自用部署先注册好自己的账号，再设 `0` 关掉 |
+| `AI_ALLOW_PRIVATE_ENDPOINT` | `0` | AI 接口地址默认拒绝本机/内网地址（防 SSRF）；自部署本地模型（Ollama / vLLM）时设 `1` 放行 |
+| `TRUST_PROXY` | `0` | 部署在可信反代后面时设 `1`，登录限流按 `X-Forwarded-For` 的真实 IP 计数 |
 | `AI_API_KEY` | 空 | 填了就启用模型（OpenAI 兼容），留空走本地引擎 |
 | `AI_BASE_URL` | `https://api.openai.com/v1` | 兼容 DeepSeek / Kimi / OpenRouter / vLLM / Ollama… |
 | `AI_MODEL` | `gpt-4o-mini` | 模型名 |
@@ -201,7 +205,12 @@ services:
 ```
 
 放到公网时：**套一层 HTTPS 反代**（Caddy / Nginx），并记住 `data/` 里是明文记录，
-备份与权限都要当数据库对待。
+备份与权限都要当数据库对待。自用部署建议同时 `ALLOW_REGISTRATION=0` 关掉开放注册。
+
+**备份与恢复**：每次写入前服务端会自动保留 `data/db.json.bak`（上一次成功写入前的版本）
+和按天轮转的 `db.json.bak-YYYY-MM-DD`（保留最近 3 天）。如果 `db.json` 损坏，
+服务会拒绝启动并把坏文件改名为 `db.json.corrupt-<时间戳>` 保留——这时把一份 `.bak`
+改名为 `db.json` 再重启即可恢复，不会静默重置成空库。
 
 ### 自己打包
 
@@ -215,8 +224,12 @@ npm run build:android   # 需要 Android SDK；debug 签名
 - 四种状态：未登录 / 已登录 / 已退出 / 离线；退出**不清数据**，只停同步，重新登录会补传。
 - 密码用 scrypt + 每用户独立盐；改密码会让其它设备上的登录立刻失效。
 - 「我的 → 在线设备」能看每台登录过的设备，除了当前这台都能单独下线。
-- **边界**：没有邮箱验证、找回密码、登录限流；没有端到端加密，服务端可读；
-  token 长期有效且存在 localStorage。
+- 登录/注册失败按 IP + 账号限流（连续失败指数退避锁定，返回 429）；token 在服务端只存哈希，
+  `db.json` 泄露也不能直接冒用在线会话。
+- AI 接口地址做 SSRF 校验：默认拒绝本机/内网地址与解析到内网的域名，本地模型需显式开
+  `AI_ALLOW_PRIVATE_ENDPOINT=1`。
+- **边界**：没有邮箱验证、找回密码；没有端到端加密，服务端可读；
+  token 长期有效且存在浏览器 localStorage。
 
 ## 文档
 
@@ -229,7 +242,7 @@ npm run build:android   # 需要 Android SDK；debug 签名
 ## 已知限制
 
 - 数据是**单文件 JSON + 全量内存**，适合个人 / 小团队；几十人并发写应换 SQLite / Postgres（Op 模型不用改，只换持久化层）。
-- 账号体系是最小实现：没有找回密码、邮箱验证、登录失败限流。
+- 账号体系是最小实现：没有找回密码、邮箱验证（登录失败限流已有）。
 - 记录没有端到端加密，`data/db.json` 里是明文。
 - 图片以 base64 存在记录里，单条 4 张、每张压到 1600px；大量放图应改成对象存储 + URL。
 - 冲突粒度是**整条记录**的后写覆盖，两人同一秒改同一条会丢掉其中一次（要逐字合并得换 CRDT）。

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { Store } from './store.js';
+import { AuthRateLimiter, isAllowedOrigin } from './guard.js';
 import type { ClientMessage, Op, Peer, ServerMessage } from './types.js';
 import {
   chatLocal,
@@ -33,7 +34,25 @@ const HERE =
 const ROOT = process.env.APP_ROOT ? path.resolve(process.env.APP_ROOT) : path.resolve(HERE, '..');
 const DIST = path.join(ROOT, 'dist');
 const PORT = Number(process.env.PORT ?? 8787);
+/** 监听地址：不设 = 所有网卡（Docker/自部署默认）；Electron 本地模式传 127.0.0.1 */
+const HOST = (process.env.HOST || '').trim() || undefined;
 const DATA_DIR = path.resolve(ROOT, process.env.DATA_DIR ?? 'data');
+/** 开放注册开关：默认开（保持旧行为），自用部署建议 ALLOW_REGISTRATION=0 关掉 */
+const ALLOW_REGISTRATION = !['0', 'false', 'no', 'off'].includes(
+  (process.env.ALLOW_REGISTRATION || '').trim().toLowerCase(),
+);
+/** 只有明确部署在可信反代后面才开，否则 X-Forwarded-For 可被伪造绕过限流 */
+const TRUST_PROXY = ['1', 'true', 'yes'].includes((process.env.TRUST_PROXY || '').trim().toLowerCase());
+const authLimiter = new AuthRateLimiter();
+
+function clientIp(req: IncomingMessage): string {
+  if (TRUST_PROXY) {
+    const forwarded = req.headers['x-forwarded-for'];
+    const first = (Array.isArray(forwarded) ? forwarded[0] : forwarded)?.split(',')[0]?.trim();
+    if (first) return first;
+  }
+  return req.socket.remoteAddress ?? 'unknown';
+}
 
 const store = new Store(DATA_DIR);
 const startedAt = Date.now();
@@ -202,13 +221,18 @@ function memosFor(
 }
 
 const server = http.createServer(async (req, res) => {
-  // 移动端壳从 https://localhost 调接口属于跨域；这里放开 origin，鉴权仍靠 Bearer token
-  res.setHeader('access-control-allow-origin', '*');
-  res.setHeader('access-control-allow-headers', 'content-type,authorization');
-  res.setHeader('access-control-allow-methods', 'GET,POST,OPTIONS');
-  res.setHeader('access-control-max-age', '86400');
+  // CORS 只放行同源与移动端壳（https://localhost 等）/ 本地开发来源，不再 *
+  const origin = req.headers.origin;
+  const corsAllowed = isAllowedOrigin(origin, req.headers.host);
+  if (origin && corsAllowed) {
+    res.setHeader('access-control-allow-origin', origin);
+    res.setHeader('vary', 'Origin');
+    res.setHeader('access-control-allow-headers', 'content-type,authorization');
+    res.setHeader('access-control-allow-methods', 'GET,POST,OPTIONS');
+    res.setHeader('access-control-max-age', '86400');
+  }
   if (req.method === 'OPTIONS') {
-    res.writeHead(204).end();
+    res.writeHead(origin && !corsAllowed ? 403 : 204).end();
     return;
   }
 
@@ -239,11 +263,29 @@ const server = http.createServer(async (req, res) => {
       };
       const username = String(body.username ?? '');
       const password = String(body.password ?? '');
-      const result =
-        pathname === '/api/auth/register'
-          ? store.register(username, password)
-          : store.login(username, password);
-      if (!result.ok) return json(res, result.code, { error: result.error });
+      const isRegister = pathname === '/api/auth/register';
+      if (isRegister && !ALLOW_REGISTRATION) {
+        return json(res, 403, { error: '本站已关闭开放注册，请联系管理员' });
+      }
+      // 失败限流：按 IP + 账号计数，连续失败指数退避锁定（内存实现，重启清零）
+      const limitKey = `${clientIp(req)}|${username.trim().toLowerCase()}`;
+      const gate = authLimiter.check(limitKey);
+      if (!gate.allowed) {
+        res.setHeader('retry-after', String(gate.retryAfterSec));
+        return json(res, 429, {
+          error: `尝试太频繁，请 ${gate.retryAfterSec} 秒后再试`,
+          retryAfter: gate.retryAfterSec,
+        });
+      }
+      const result = isRegister
+        ? store.register(username, password)
+        : store.login(username, password);
+      if (!result.ok) {
+        const after = authLimiter.recordFailure(limitKey);
+        if (after.locked) res.setHeader('retry-after', String(after.retryAfterSec));
+        return json(res, result.code, { error: result.error });
+      }
+      authLimiter.recordSuccess(limitKey);
       return json(res, 200, { token: result.token, user: result.user });
     } catch (err) {
       return json(res, 400, { error: (err as Error).message });
@@ -257,14 +299,14 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (pathname === '/api/auth/me') {
-    const me = store.userByToken(bearer(req) ?? url.searchParams.get('token') ?? undefined);
+    const me = store.userByToken(bearer(req));
     if (!me) return json(res, 401, { error: '未登录或登录已失效' });
     return json(res, 200, { user: me });
   }
 
   /* ----------------------------- 群组 ----------------------------- */
 
-  const user = store.userByToken(bearer(req) ?? url.searchParams.get('token') ?? undefined);
+  const user = store.userByToken(bearer(req));
 
   // 改密码：要求原密码；改完把其它设备上的登录作废，只留这台
   if (pathname === '/api/auth/password' && req.method === 'POST') {
@@ -643,14 +685,14 @@ const server = http.createServer(async (req, res) => {
     try {
       const body = JSON.parse(await readBody(req)) as { ops?: Op[] };
       const ops = Array.isArray(body.ops) ? body.ops : [];
-      const accepted = store.applyMany(ops, user.id);
+      const { accepted, rejected } = store.applyManyDetailed(ops, user.id);
       if (accepted.length) {
         broadcastSpaces(
           new Set(accepted.map((op) => op.spaceId)),
           { type: 'ops', seq: store.seq, ops: accepted },
         );
       }
-      return json(res, 200, { seq: store.seq, applied: accepted.length });
+      return json(res, 200, { seq: store.seq, applied: accepted.length, rejected });
     } catch (err) {
       return json(res, 400, { error: (err as Error).message });
     }
@@ -785,7 +827,7 @@ wss.on('connection', (ws) => {
     }
 
     if (msg.type === 'ops' && Array.isArray(msg.ops)) {
-      const accepted = store.applyMany(msg.ops, me.userId);
+      const { accepted, ackIds, rejected } = store.applyManyDetailed(msg.ops, me.userId);
       if (accepted.length) {
         broadcastSpaces(
           new Set(accepted.map((op) => op.spaceId)),
@@ -793,7 +835,8 @@ wss.on('connection', (ws) => {
           ws,
         );
       }
-      send(ws, { type: 'ack', seq: store.seq, ids: msg.ops.map((o) => o.id) });
+      // ack 只包含已接受/已存在/已被覆盖的；被拒绝的单独列出，客户端丢弃并提示
+      send(ws, { type: 'ack', seq: store.seq, ids: ackIds, rejected });
       return;
     }
 
@@ -835,8 +878,8 @@ const heartbeat = setInterval(() => {
 
 wss.on('close', () => clearInterval(heartbeat));
 
-server.listen(PORT, () => {
-  console.log(`\n  随手记 · 同步服务  http://localhost:${PORT}`);
+server.listen(PORT, HOST, () => {
+  console.log(`\n  随手记 · 同步服务  http://${HOST ?? 'localhost'}:${PORT}`);
   console.log(`  数据文件         ${path.join(DATA_DIR, 'db.json')}`);
   console.log(`  已载入           ${store.userCount} 个账号 / ${store.recordCount} 条记录 / seq ${store.seq}\n`);
 });

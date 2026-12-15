@@ -19,6 +19,7 @@
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import path from 'node:path';
+import { assertAiUrlAllowed, validateAiBaseUrl } from './guard.js';
 
 export type Provider = 'auto' | 'openai' | 'anthropic' | 'gemini';
 export type ResolvedProvider = Exclude<Provider, 'auto'>;
@@ -133,6 +134,8 @@ export function saveConfig(dataDir: string, patch: Partial<LlmConfig>): LlmConfi
     model: (patch.model ?? current.model).trim(),
     maxTokens: Number(patch.maxTokens ?? current.maxTokens) || 1024,
   };
+  // 保存时先过 SSRF 同步校验（协议/字面量内网地址），别等调用时才发现
+  if (next.baseUrl) validateAiBaseUrl(next.baseUrl);
   const file = filePath(dataDir);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify(next, null, 2), { mode: 0o600 });
@@ -323,11 +326,67 @@ async function explainFetchError(err: unknown, url: string, timeoutMs: number): 
   if (e?.name === 'AbortError' || e?.name === 'TimeoutError') {
     return `请求超时：${Math.round(timeoutMs / 1000)} 秒内没有响应。检查网络，或换一个更近的接口地址。`;
   }
+  // SSRF 校验的拒绝信息本身就是给用户看的，不要再包装成连接失败
+  if (/已拒绝|只支持 http|格式不对|不要带用户名密码|重定向次数过多|响应过大/.test(e?.message ?? '')) {
+    return e.message;
+  }
   const code = e?.cause?.code ?? '';
   const hint = NET_HINT[code];
   const head = code ? `连接失败（${code}）${hint ? `：${hint}` : `：${e.cause?.message ?? ''}`}` : `连接失败：${e.message}`;
   const diag = await diagnoseHost(url);
   return diag ? `${head}。${diag}` : head;
+}
+
+
+/* ------------------------------------------------------------------ *
+ * 出站请求防护：SSRF 校验（含重定向每一跳）+ 响应大小上限
+ * ------------------------------------------------------------------ */
+
+const MAX_JSON_BYTES = 4 * 1024 * 1024;
+const MAX_STREAM_BYTES = 8 * 1024 * 1024;
+
+/**
+ * fetch 的安全包装：发请求前 assertAiUrlAllowed（DNS 解析后校验 IP），
+ * 重定向手动跟随且每一跳都重新校验，防止公网地址 302 跳进内网。
+ */
+async function safeFetch(url: string, init: RequestInit): Promise<Response> {
+  let current = url;
+  let method = (init.method ?? 'GET').toUpperCase();
+  let body = init.body;
+  for (let hop = 0; hop <= 3; hop += 1) {
+    await assertAiUrlAllowed(current);
+    const res = await fetch(current, { ...init, method, body, redirect: 'manual' });
+    if (res.status < 300 || res.status >= 400) return res;
+    const location = res.headers.get('location');
+    if (!location) return res;
+    if (hop === 3) throw new Error('接口重定向次数过多');
+    current = new URL(location, current).toString();
+    if (res.status === 303) {
+      method = 'GET';
+      body = undefined;
+    }
+    await res.body?.cancel().catch(() => undefined);
+  }
+  throw new Error('接口重定向次数过多');
+}
+
+/** 带大小上限地读响应体，超限直接抛错而不是把内存吃光 */
+async function readCapped(res: Response, limit: number): Promise<string> {
+  if (!res.body) return '';
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      await reader.cancel().catch(() => undefined);
+      throw new Error(`接口响应过大（超过 ${Math.round(limit / 1024 / 1024)}MB），已中断`);
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString('utf8');
 }
 
 async function postJson(url: string, headers: Record<string, string>, body: unknown, timeoutMs = 45000) {
@@ -336,7 +395,7 @@ async function postJson(url: string, headers: Record<string, string>, body: unkn
   try {
     let res: Response;
     try {
-      res = await fetch(url, {
+      res = await safeFetch(url, {
         method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'application/json', 'user-agent': 'suishouji/1.2', ...headers },
         body: JSON.stringify(body),
@@ -345,7 +404,7 @@ async function postJson(url: string, headers: Record<string, string>, body: unkn
     } catch (err) {
       throw new Error(await explainFetchError(err, url, timeoutMs));
     }
-    const text = await res.text();
+    const text = await readCapped(res, MAX_JSON_BYTES);
     if (!res.ok) {
       throw new Error(describeHttpError(res.status, text));
     }
@@ -367,7 +426,7 @@ async function getJson(url: string, headers: Record<string, string>, timeoutMs =
   try {
     let res: Response;
     try {
-      res = await fetch(url, {
+      res = await safeFetch(url, {
         method: 'GET',
         headers: { accept: 'application/json', 'user-agent': 'suishouji/1.2', ...headers },
         signal: ctrl.signal,
@@ -375,7 +434,7 @@ async function getJson(url: string, headers: Record<string, string>, timeoutMs =
     } catch (err) {
       throw new Error(await explainFetchError(err, url, timeoutMs));
     }
-    const text = await res.text();
+    const text = await readCapped(res, MAX_JSON_BYTES);
     if (!res.ok) throw new Error(describeHttpError(res.status, text));
     if (!text) throw new Error('接口返回为空');
     try {
@@ -553,7 +612,7 @@ async function postStream(
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(url, {
+    const res = await safeFetch(url, {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: 'text/event-stream', 'user-agent': 'suishouji/1.2', ...headers },
       body: JSON.stringify(body),
@@ -564,9 +623,15 @@ async function postStream(
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    let total = 0;
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
+      total += value.byteLength;
+      if (total > MAX_STREAM_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        return false;
+      }
       buffer += decoder.decode(value, { stream: true });
       let idx = buffer.indexOf('\n');
       while (idx >= 0) {
